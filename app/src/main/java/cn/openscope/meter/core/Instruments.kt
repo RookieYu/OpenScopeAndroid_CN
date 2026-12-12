@@ -346,12 +346,24 @@ class MeterControl(private val session: ScpiSession, private val scope: Coroutin
     val hold: StateFlow<Boolean> = _hold
 
     private var job: Job? = null
+    @Volatile private var parallelReady = false
 
     fun start(intervalMs: Long = 250) {
         if (job?.isActive == true) return
+        parallelReady = false
         job = scope.launch {
             try {
+                // 真机在示波器 profile 下，DMM:CONF 会返回 -113。必须先开启并行模式，
+                // 让万用表与信号源在同一会话中可用（原项目进入万用表页时也这样做）。
                 session.command("SYST:PAR ON", checkError = true)
+                // 确认固件已锁定并行模式；ZT703S 从 DMM profile 开启时可能重新枚举，
+                // 这里用 SYST:PAR? 读回，未就绪则重试（最多约 3 秒）。
+                var tries = 0
+                while (isActive && tries < 10 && session.query("SYST:PAR?")?.trim() != "1") {
+                    tries++
+                    delay(300)
+                }
+                parallelReady = session.query("SYST:PAR?")?.trim() == "1"
                 while (isActive) {
                     val fnName = session.query("DMM:FUNC?")
                     val raw = session.query("DMM:MEAS?")
@@ -369,19 +381,45 @@ class MeterControl(private val session: ScpiSession, private val scope: Coroutin
         }
     }
 
-    fun stop() { job?.cancel(); job = null }
+    fun stop() { job?.cancel(); job = null; parallelReady = false }
+
+    /** 等待并行模式就绪；尚未启动 meter 时先启动它。 */
+    private suspend fun ensureReady(): Boolean {
+        if (job?.isActive != true) start()
+        repeat(40) { if (parallelReady) return true; delay(100) }
+        return parallelReady
+    }
 
     fun select(fn: MeterFunction) {
         _history.value = emptyList()
         _rel.value = null
+        // 固件拒绝远程切换到温度档（-221），只能由仪表自身的档位旋钮选择，App 跟随显示。
+        if (fn == MeterFunction.TEMP) {
+            _error.value = "温度档请在仪表上用档位旋钮选择，本 App 会跟随显示。"
+            return
+        }
         scope.launch {
+            if (!ensureReady()) {
+                _error.value = "万用表未就绪：无法开启并行模式，请检查连接后重试。"
+                return@launch
+            }
             val errs = session.operation(fn.configure)
-            if (errs.isNotEmpty()) _error.value = "${fn.label}: ${errs.first()}"
-            else _error.value = null
+            if (errs.isNotEmpty()) {
+                _error.value = "${fn.label}: ${errs.first()}"
+            } else {
+                _error.value = null
+                // 档位切换后主动刷新一次读数，避免界面停留在旧档位
+                session.query("DMM:FUNC?")?.let { name ->
+                    val v = Parsers.num(session.query("DMM:MEAS?"))
+                    _reading.value = MeterReading(
+                        Parsers.meterFunction(name), v, v != null && v >= 1e8,
+                        name.trim().trim('"'))
+                }
+            }
         }
     }
-    fun autoRange() { scope.launch { session.operation("DMM:AUTO") } }
-    fun range(index: Int) { scope.launch { session.operation("DMM:RANG $index") } }
+    fun autoRange() { scope.launch { if (ensureReady()) session.operation("DMM:AUTO") } }
+    fun range(index: Int) { scope.launch { if (ensureReady()) session.operation("DMM:RANG $index") } }
     fun setRelative() { _reading.value?.value?.let { _rel.value = it } }
     fun clearRelative() { _rel.value = null }
     fun toggleHold() {
