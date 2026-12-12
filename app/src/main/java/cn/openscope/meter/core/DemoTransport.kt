@@ -10,7 +10,7 @@ import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.random.Random
+import java.util.Random
 
 /**
  * 模拟一台 ZT703S，讲同样的 SCPI 子集，让 App 在没有硬件时也能完整体验。
@@ -349,9 +349,9 @@ class DemoTransport : Transport {
         val f1 = if (genOn && genShape == "SQU") genFreq else signalFrequency1
         for (i in 0 until n) {
             val t = t0 + i * dt
-            c1[i] = 1.6 * sin(2 * PI * f1 * t) + 0.06 * sin(2 * PI * 3 * f1 * t) + 0.02 * random.nextGaussian()
+            c1[i] = (1.6 * sin(2 * PI * f1 * t) + 0.06 * sin(2 * PI * 3 * f1 * t) + 0.02 * random.nextGaussian()).toFloat()
             val ph = (t * signalFrequency2) - floor(t * signalFrequency2)
-            c2[i] = (if (ph < 0.5) 2.6 else 0.0) + 0.015 * random.nextGaussian()
+            c2[i] = ((if (ph < 0.5) 2.6 else 0.0) + 0.015 * random.nextGaussian()).toFloat()
         }
         for (ch in 1..2) {
             val data = if (ch == 1) c1 else c2
@@ -367,7 +367,7 @@ class DemoTransport : Transport {
     private fun measurements(): String {
         // freq, vpp, rms, period, mean, min, max, acRms, duty, rising, ?, counter, amplitude, top, bottom
         return listOf(num(1000.0), num(3.2), num(1.13), num(1e-3), num(0.0), num(-1.6), num(1.6),
-            num(1.13), num(50.0), num(1000), "0", num(1000.0), num(3.2), num(1.6), num(-1.6), "0", "NONE").joinToString(",")
+            num(1.13), num(50.0), num(1000.0), "0", num(1000.0), num(3.2), num(1.6), num(-1.6), "0", "NONE").joinToString(",")
     }
 
     private fun dmmValue(): Double = when (dmmFunction) {

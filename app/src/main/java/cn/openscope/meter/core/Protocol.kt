@@ -79,8 +79,9 @@ data class ScopeSettings(
 data class ScopeStatus(
     val triggerState: String = "AUTO",
     val sampleRate: Double? = null,
-    val stopped: Boolean get() = triggerState == "STOP" || triggerState == "HALT",
-)
+) {
+    val stopped: Boolean get() = triggerState == "STOP" || triggerState == "HALT"
+}
 
 data class DeviceInfo(
     val idn: String = "", val model: String = "", val firmware: String = "",
