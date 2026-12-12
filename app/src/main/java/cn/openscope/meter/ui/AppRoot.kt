@@ -12,6 +12,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,6 +35,15 @@ fun AppRoot(vm: AppViewModel) {
     val connection by vm.connection.collectAsState()
     var tab by remember { mutableStateOf(Tab.SCOPE) }
     val connected = connection is ConnectionState.Connected && vm.scopeEngine != null
+
+    // 进入万用表页时启动 DMM（发送 SYST:PAR ON 打开并行模式）。
+    // 真机若停留在示波器 profile，DMM:CONF 档位命令会返回 -113；必须先开并行模式。
+    DisposableEffect(tab, connected) {
+        if (connected && tab == Tab.METER) vm.startMeter()
+        onDispose {
+            if (tab == Tab.METER) vm.stopMeter()
+        }
+    }
 
     if (!connected) {
         ConnectScreen(vm)

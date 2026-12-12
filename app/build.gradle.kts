@@ -11,6 +11,15 @@ android {
     namespace = "cn.openscope.meter"
     compileSdk = 35
 
+    signingConfigs {
+        create("release") {
+            storeFile = file("openscope.jks")
+            storePassword = "openscope123"
+            keyAlias = "openscope"
+            keyPassword = "openscope123"
+        }
+    }
+
     defaultConfig {
         applicationId = "cn.openscope.meter"
         minSdk = 26
@@ -22,6 +31,7 @@ android {
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
             isShrinkResources = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

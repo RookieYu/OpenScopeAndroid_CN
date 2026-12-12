@@ -26,6 +26,13 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: 恢复签名密钥
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > app/openscope.jks
+          ls -l app/openscope.jks
+
       - name: 构建 Release APK
         run: |
           chmod +x ./gradlew
