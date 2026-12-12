@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Grid -->
+    <path
+        android:pathData="M14,38 L94,38 M14,54 L94,54 M14,70 L94,70 M38,20 L38,88 M54,20 L54,88 M70,20 L70,88"
+        android:strokeColor="#3358C8F0"
+        android:strokeWidth="1.2" />
+    <!-- Sine-like waveform -->
+    <path
+        android:pathData="M16,54 C24,54 24,30 32,30 C40,30 40,78 48,78 C56,78 56,30 64,30 C72,30 72,70 80,70 C86,70 88,54 92,54"
+        android:strokeColor="#FF3DDC84"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

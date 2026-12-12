@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ZOYI ZT703S / ZT706S with OpenOSC firmware (STM32 CDC, VID 0483 PID 572A). -->
+    <usb-device vendor-id="1152" product-id="22314" />
+</resources>
