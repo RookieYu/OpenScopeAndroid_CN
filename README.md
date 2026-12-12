@@ -1,6 +1,6 @@
 # 示波万用表 · OpenScopeCN
 
-面向 ZOYI ZT703S / ZT706S 等 OpenOSC 固件的**全中文安卓上位机**。参考 `zoyi_gui` 桌面端的通信实现与界面布局，重新设计了一套简洁的 Kotlin + Jetpack Compose 应用，术语采用电子测量领域的规范中文表达。
+面向 ZOYI ZT703S / ZT706S 等 OpenOSC 固件的**全中文安卓上位机**。参考 Flavio Morsoletto（[@fletto2](https://github.com/fletto2)）的 `zoyi_gui` 桌面端的通信实现与界面布局，重新设计了一套简洁的 Kotlin + Jetpack Compose 应用，术语采用电子测量领域的规范中文表达。
 
 本项目是 [OpenOSC-Android](https://github.com/smokkelaar/OpenOSC-Android) 的中文重写版，原项目作者为 **Sebastiaan Laro-Tol（GitHub: [@smokkelaar](https://github.com/smokkelaar)）**。本项目在协议实现与界面设计上大量借鉴了他的工作，在此向原作者致以诚挚谢意（详见文末「致谢」）。
 
@@ -143,7 +143,7 @@ OpenScopeCN/
 本项目站在以下开源工作的肩膀上，谨向各位作者致以诚挚谢意：
 
 - **[Sebastiaan Laro-Tol（GitHub: [@smokkelaar](https://github.com/smokkelaar)）](https://github.com/smokkelaar)** —— 原安卓上位机 [OpenOSC-Android](https://github.com/smokkelaar/OpenOSC-Android) 的作者（资深嵌入式测试工程师）。本项目的 SCPI 会话机制、波形/万用表/信号源控制逻辑、传输层设计以及演示仪器思路均源自他的实现。
-- **[@smokkelaar](https://github.com/smokkelaar)** —— 桌面端 [zoyi_gui](https://github.com/smokkelaar/zoyi_gui)（MIT 许可）的作者。本项目的通信协议细节（如 `WAV:FRAM?` 双通道成帧、`WAV:MEAS?` 板载测量、峰值抽取等）和界面布局参考了该项目。
+- **[Flavio Morsoletto（GitHub: [@fletto2](https://github.com/fletto2)）](https://github.com/fletto2)** —— 桌面端 [zoyi_gui](https://github.com/fletto2/zoyi_gui)（MIT 许可）的作者。本项目的通信协议细节（如 `WAV:FRAM?` 双通道成帧、`WAV:MEAS?` 板载测量、峰值抽取等）和界面布局参考了该项目。
 - **[@bve](https://github.com/bve)** —— [OpenOSC 固件](https://github.com/bve/OpenOSC) 的作者。正是固件提供的 SCPI 桌面扩展，使手机成为示波万用表的屏幕与控制器成为可能。
 
 原本项目与参考项目均为开源社区贡献，本项目在其基础上做中文本地化与精简重构，希望能让更多中文用户方便地使用这些出色的工具。
