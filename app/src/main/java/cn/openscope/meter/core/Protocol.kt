@@ -99,30 +99,65 @@ data class Measurements(
 
 // ------------------------------------------------------------------ 万用表
 
-enum class MeterFunction(val label: String, val unit: String, val configure: String) {
-    VDC("直流电压", "V", "DMM:CONF:VOLT:DC"),
-    VAC("交流电压", "V", "DMM:CONF:VOLT:AC"),
-    ADC("直流电流", "A", "DMM:CONF:CURR:DC"),
-    AAC("交流电流", "A", "DMM:CONF:CURR:AC"),
-    OHM("电阻", "Ω", "DMM:CONF:RES"),
-    CONT("通断", "Ω", "DMM:CONF:CONT"),
-    DIODE("二极管", "V", "DMM:CONF:DIOD"),
-    CAP("电容", "F", "DMM:CONF:CAP"),
-    TEMP("温度", "°C", "DMM:CONF:TEMP"),
+/** 与 zoyi_gui 的 dmm::Function 顺序、CONF 命令逐项一致（固件 SYST:DMM:RES? 的第 1 字段即序号）。 */
+enum class MeterFunction(val index: Int, val label: String, val unit: String, val configure: String) {
+    VDC(0, "直流电压", "V", "CONF:VOLT:DC"),
+    VAC(1, "交流电压", "V", "CONF:VOLT:AC"),
+    OHM(2, "电阻", "Ω", "CONF:RES"),
+    CONT(3, "通断", "Ω", "CONF:CONT"),
+    DIODE(4, "二极管", "V", "CONF:DIOD"),
+    CAP(5, "电容", "F", "CONF:CAP"),
+    ADC(6, "直流电流", "A", "CONF:CURR:DC"),
+    AAC(7, "交流电流", "A", "CONF:CURR:AC"),
+    MVDC(8, "毫伏直流", "V", "CONF:MVOL:DC"),
+    MVAC(9, "毫伏交流", "V", "CONF:MVOL:AC"),
+    MADC(10, "毫安直流", "A", "CONF:MCUR:DC"),
+    MAAC(11, "毫安交流", "A", "CONF:MCUR:AC"),
+    TEMP(12, "温度", "°C", "CONF:TEMP");
+
+    companion object {
+        fun byIndex(i: Int): MeterFunction? = entries.firstOrNull { it.index == i }
+    }
 }
 
+/** DataStatus 顺序与固件一致；6 = OVERLOAD。 */
+private val DMM_HEALTH = arrayOf("正常", "无数据", "忙", "参数错误", "不支持", "数据包错误", "超量程", "数据过期", "IO 错误")
+
+/** SYST:DMM:RES? = fn,primary,health,secondary,qty2,rangeIdx,auto,hold,rel,seq,ts */
 data class MeterReading(
     val function: MeterFunction? = null,
     val value: Double? = null,
-    val overload: Boolean = false,
-    val rawFunction: String = "",
+    val health: Int = 0,
+    val secondary: Double? = null,
+    val secondaryQuantity: Int = 0,
+    val rangeIndex: Int = 0,
+    val autoRange: Boolean = true,
+    val hold: Boolean = false,
+    val relative: Boolean = false,
+    val sequence: Long = 0L,
+    val timestamp: String = "",
+) {
+    val overload: Boolean get() = health == 6
+    val healthText: String get() = DMM_HEALTH.getOrNull(health) ?: "未知状态"
+    val rawFunction: String get() = function?.label ?: "--"
+}
+
+/** SYST:DMM:STAT? = count,min,max,avg,qty,seq */
+data class DmmStats(
+    val count: Int = 0, val min: Double? = null, val max: Double? = null, val avg: Double? = null,
 )
+
+/** SYST:DMM:RANG:LIST? = count,max1,max2... */
+data class DmmRanges(val labels: List<String> = emptyList()) {
+    val count: Int get() = labels.size
+}
 
 // ------------------------------------------------------------------ 信号源
 
+/** SOUR:FUNC? 的返回值逐项照抄 zoyi_gui / 固件 Shape 顺序。 */
 enum class GenShape(val scpi: String, val label: String) {
     SINE("SIN", "正弦波"), SQUARE("SQU", "方波"), TRIANGLE("TRI", "三角波"),
-    RAMP("RAMP", "斜坡波"), PULSE("POS", "脉冲波"), ARB("ARB", "任意波");
+    HALF_SINE("HALF", "半正弦波"), PULSE("POS", "脉冲波"), RAMP("RAMP", "斜坡波");
 
     companion object {
         fun parse(s: String?): GenShape? = entries.firstOrNull { it.scpi == s?.trim()?.uppercase() }
@@ -132,10 +167,14 @@ enum class GenShape(val scpi: String, val label: String) {
 data class GenState(
     val shape: GenShape = GenShape.SINE,
     val frequency: Double = 1000.0,
-    val amplitude: Double? = null,
     val duty: Double? = null,
     val output: Boolean = false,
-    val level: String? = null,   // ZT703S 电平预设: DED/LOW/HIGH/CUST
+    val level: String = "DED",      // SOUR:LEV:PROF: DED/LOW/HIGH/CUST
+    val lowCode: Int? = null,       // SOUR:LEV:LOW 0..4095
+    val highCode: Int? = null,      // SOUR:LEV:HIGH 0..4095
+    val squareDrive: String = "FACT",
+    val path: String = "",
+    val startup: String = "OFF",
 )
 
 // ------------------------------------------------------------------ 解析器
@@ -240,16 +279,13 @@ object Parsers {
         "TRIG:MODE?",
     )
 
-    /** ACQ:STAT?（以 | 分隔）。 */
+    /** TRIG:STAT? -> TD / WAIT / RUN / AUTO / STOP；兼容旧的 | 分隔格式。 */
     fun parseStatus(line: String): ScopeStatus? {
         val f = line.trim().split('|')
-        if (f.size < 2) return null
         val state = f[0].trim().trim('"').uppercase()
-        if (state == "NAN") return null
+        if (state.isEmpty() || state == "NAN") return null
         return ScopeStatus(triggerState = state, sampleRate = num(f.getOrNull(2)))
     }
-
-    val STATUS_FIELDS = listOf("TRIG:STAT?", "TRIG:SWE?", "ACQ:SRAT?")
 
     fun parseDeviceInfo(idn: String?, cap: String?): DeviceInfo {
         val raw = LinkedHashMap<String, String>()
@@ -271,10 +307,11 @@ object Parsers {
         )
     }
 
-    /** WAV:MEAS?: 逗号分隔字段。 */
+    /** WAV:MEAS? 字段顺序与固件 Measurement 枚举一致：
+     *  f,Vpp,RMS,T,Avg,Min,Max,AC,Duty,n,off,FC,Amp,Top,Bot,clipped,SPEC。 */
     fun parseMeasurements(line: String): Measurements? {
         val f = line.trim().split(',')
-        if (f.size < 9) return null
+        if (f.size < 9 || f[0].equals("NAN", true)) return null
         return Measurements(
             frequency = num(f[0]), vpp = num(f[1]), rms = num(f[2]), period = num(f[3]),
             mean = num(f[4]), min = num(f[5]), max = num(f[6]), acRms = num(f[7]), duty = num(f[8]),
@@ -282,21 +319,105 @@ object Parsers {
         )
     }
 
-    fun meterFunction(name: String?): MeterFunction? {
-        val n = name?.trim()?.trim('"')?.uppercase() ?: return null
-        return when {
-            n.startsWith("VOLT AC") || n.startsWith("MVOLT AC") -> MeterFunction.VAC
-            n.startsWith("VOLT") || n.startsWith("MVOLT") -> MeterFunction.VDC
-            n.startsWith("CURR AC") || n.startsWith("MCURR AC") -> MeterFunction.AAC
-            n.startsWith("CURR") || n.startsWith("MCURR") -> MeterFunction.ADC
-            n.startsWith("RES") -> MeterFunction.OHM
-            n.startsWith("CONT") -> MeterFunction.CONT
-            n.startsWith("DIOD") -> MeterFunction.DIODE
-            n.startsWith("CAP") -> MeterFunction.CAP
-            n.startsWith("TEMP") -> MeterFunction.TEMP
-            else -> null
-        }
+    /** SYST:DMM:RES? 的完整解析。 */
+    fun parseDmmResult(line: String): MeterReading? {
+        val f = line.trim().split(',')
+        if (f.size < 10) return null
+        val index = f[0].trim().toIntOrNull() ?: return null
+        return MeterReading(
+            function = MeterFunction.byIndex(index),
+            value = num(f[1]),
+            health = f[2].trim().toIntOrNull() ?: 0,
+            secondary = num(f[3]),
+            secondaryQuantity = f.getOrNull(4)?.trim()?.toIntOrNull() ?: 0,
+            rangeIndex = f.getOrNull(5)?.trim()?.toIntOrNull() ?: 0,
+            autoRange = (f.getOrNull(6)?.trim()?.toIntOrNull() ?: 0) == 1,
+            hold = (f.getOrNull(7)?.trim()?.toIntOrNull() ?: 0) != 0,
+            relative = (f.getOrNull(8)?.trim()?.toIntOrNull() ?: 0) != 0,
+            sequence = f.getOrNull(9)?.trim()?.toLongOrNull() ?: 0L,
+            timestamp = f.getOrNull(10)?.trim().orEmpty(),
+        )
     }
+
+    /** SYST:DMM:STAT? = count,min,max,avg,qty,seq。 */
+    fun parseDmmStats(line: String): DmmStats? {
+        val f = line.trim().split(',')
+        if (f.size < 4) return null
+        return DmmStats(
+            count = f[0].trim().toIntOrNull() ?: 0,
+            min = num(f[1]), max = num(f[2]), avg = num(f[3]),
+        )
+    }
+
+    /** SYST:DMM:RANG:LIST? = count,max1,max2...；用与 zoyi_gui 相同的工程前缀文字。 */
+    fun parseDmmRanges(line: String, unit: String, noPrefix: Boolean = false): DmmRanges {
+        val f = line.trim().split(',')
+        if (f.isEmpty()) return DmmRanges()
+        val labels = f.drop(1).mapNotNull { num(it) }.map { v ->
+            if (noPrefix) "${Units.format(v, unit, 1)}" else {
+                val (mantissa, prefix) = Units.siText(v)
+                "$mantissa $prefix$unit".trim()
+            }
+        }
+        return DmmRanges(labels)
+    }
+
+    /** WAV:DATA? 的原始字节按 preamble 换算为伏特（STOP 时读取整段记录）。 */
+    fun parseRawSamples(data: ByteArray, pre: Preamble): Trace {
+        val bpp = if (pre.isPeak) 2 else 1
+        val n = data.size / bpp
+        val min = FloatArray(n)
+        var max: FloatArray? = null
+        val yo = (pre.yorg + pre.yref).toFloat()
+        val yi = pre.yinc.toFloat()
+        if (bpp == 2) {
+            val hi = FloatArray(n)
+            for (i in 0 until n) {
+                min[i] = ((data[i * 2].toInt() and 0xFF) - yo) * yi
+                hi[i] = ((data[i * 2 + 1].toInt() and 0xFF) - yo) * yi
+            }
+            max = hi
+        } else {
+            for (i in 0 until n) min[i] = ((data[i].toInt() and 0xFF) - yo) * yi
+        }
+        return Trace(1, pre, min, max)
+    }
+}
+
+/** zoyi_gui 逐字段轮询的示波器状态查询（不是 OpenOSC-Android 臆造的 ACQ:SETT?）。 */
+val SCOPE_POLL_FIELDS = listOf(
+    "TIM:SCAL?", "TIM:OFFS?", "TRIG:EDGE:SOUR?", "TRIG:EDGE:SLOP?", "TRIG:EDGE:LEV?",
+    "TRIG:EDGE:NREJ?", "TRIG:POS?", "ACQ:SRAT?", "ACQ:MDEP?", "ACQ:ROLL?", "CHAN1:DISP?",
+    "CHAN1:COUP?", "CHAN1:PROB?", "CHAN1:SCAL?", "CHAN1:OFFS?", "CHAN2:DISP?",
+    "CHAN2:COUP?", "CHAN2:PROB?", "CHAN2:SCAL?", "CHAN2:OFFS?", "TRIG:MODE?"
+)
+
+/** 21 条逐字段查询 -> ScopeSettings（值为 NAN 的字段保留默认）。 */
+fun scopeSettingsFrom(values: List<String>): ScopeSettings {
+    fun n(i: Int) = Parsers.num(values.getOrNull(i))
+    fun bool(i: Int) = Parsers.bool(values.getOrNull(i))
+    fun str(i: Int) = values.getOrNull(i)?.trim()?.trim('"')?.uppercase().orEmpty()
+    fun channel(base: Int) = ChannelSettings(
+        enabled = bool(base) ?: true,
+        acCoupled = str(base + 1).startsWith("AC"),
+        probe = n(base + 2) ?: 1.0,
+        scale = n(base + 3) ?: 1.0,
+        offset = n(base + 4) ?: 0.0,
+    )
+    val pos = n(6) ?: 50.0
+    val scal = n(0) ?: 500e-6
+    return ScopeSettings(
+        timeScale = scal,
+        timeOffset = n(1) ?: ((0.5 - pos / 100.0) * 10.0 * scal),
+        triggerSource = str(2).removePrefix("CHAN").toIntOrNull() ?: 1,
+        triggerRising = str(3) != "NEG",
+        triggerLevel = n(4),
+        noiseReject = bool(5) ?: false,
+        triggerPosition = pos,
+        memoryDepth = n(8)?.toInt(),
+        channels = listOf(channel(10), channel(15)),
+        triggerMode = str(20).let { if (it.isEmpty() || it == "NAN") "EDGE" else it },
+    )
 }
 
 // ------------------------------------------------------------------ 单位与档位
@@ -305,6 +426,27 @@ object Units {
     private val prefixes = listOf(
         1e12 to "T", 1e9 to "G", 1e6 to "M", 1e3 to "k", 1.0 to "",
         1e-3 to "m", 1e-6 to "µ", 1e-9 to "n", 1e-12 to "p")
+
+    /** 取工程前缀，例如 0.0047 -> "m"。 */
+    fun prefixOf(value: Double): String {
+        if (value == 0.0 || !value.isFinite()) return ""
+        val a = abs(value)
+        return prefixes.firstOrNull { a >= it.first * 0.9999 }?.second ?: "p"
+    }
+
+    /** 与 zoyi_gui 的 siText 一致：有效数字 1..999，返回尾数，前缀另给。 */
+    fun siText(value: Double): Pair<String, String> {
+        if (!value.isFinite() || value == 0.0) return "0" to ""
+        val factor = prefixes.firstOrNull { abs(value) >= it.first * 0.9999 }?.first ?: 1e-12
+        val prefix = prefixes.firstOrNull { it.first == factor }?.second ?: ""
+        val m = value / factor
+        val dec = when {
+            abs(m) >= 100.0 -> 2
+            abs(m) >= 10.0 -> 3
+            else -> 4
+        }
+        return String.format(Locale.ROOT, "%.${dec}f", m) to prefix
+    }
 
     /** 带工程前缀的格式化，如 1.234 kHz、500 µs。 */
     fun format(value: Double?, unit: String, digits: Int = 3): String {

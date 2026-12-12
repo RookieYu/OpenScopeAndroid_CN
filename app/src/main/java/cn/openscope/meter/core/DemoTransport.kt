@@ -54,10 +54,16 @@ class DemoTransport : Transport {
     private var held: Array<FloatArray>? = null
     private var parallel = false
 
-    // 万用表 / 信号源状态
-    private var dmmFunction = "VOLT"
-    private var dmmRange = 0
+    // 万用表 / 信号源状态（dmmFn 与 MeterFunction.index 一致）
+    private var dmmFn = 0
+    private var dmmRange = 1
     private var dmmAuto = true
+    private var dmmHold = false
+    private var dmmRel = false
+    private var tempUnit = "C"
+    private var secondaryOn = false
+    private var dmmSeq = 0L
+    private var meterMode = "SCOP"
     private var genShape = "SIN"
     private var genFreq = 1000.0
     private var genAmp = 3.3
@@ -145,9 +151,10 @@ class DemoTransport : Transport {
         }
         fun bArg(): Boolean? = when (arg.uppercase()) { "1", "ON" -> true; "0", "OFF" -> false; else -> null }
 
-        // 万用表档位命令为 DMM:CONF:VOLT:DC / DMM:CONF:RES 等形式
-        if (h.startsWith("DMM:CONF")) {
-            handleDmmConfig(h.removePrefix("DMM:CONF").removePrefix(":").replace("?", ""), query)
+        // 万用表档位：并行会话下为 DMM:CONF:*，DMM profile 下为 CONF:*
+        val confArg = h.removePrefix("DMM:").let { if (it.startsWith("CONF")) it.removePrefix("CONF").removePrefix(":") else null }
+        if (confArg != null) {
+            handleDmmConfig(confArg.replace("?", ""), query)
             return
         }
 
@@ -178,24 +185,27 @@ class DemoTransport : Transport {
             "SYST:ERR" -> reply(errors.removeFirstOrNull() ?: "0,\"No error\"")
             "SYST:CAP" -> reply("MODEL=ZT703S,FW=demo,CHAN=2,REC=$memDepth,GEN=DAC,DMM=6000,PAR=1,DATA=WAVE;ENV;VIEW;MEAS")
             "SYST:PAR" -> if (query) reply(if (parallel) "1" else "0") else parallel = bArg() ?: parallel
-            "SYST:REM" -> reply("0")
+            "SYST:REM" -> if (query) reply("0") else Unit
+            "SYST:MODE" -> if (query) reply(meterMode) else if (arg.isNotEmpty()) meterMode = arg.uppercase().take(3)
+            "SYST:DMM:RES" -> reply(dmmResult())
+            "SYST:DMM:STAT" -> reply("0,NAN,NAN,NAN,0,$dmmSeq")
+            "SYST:DMM:STAT:RES" -> Unit
+            "SYST:DMM:RANG:LIST" -> reply(listOf("4", "1000", "100", "10", "1").joinToString(","))
+            "SYST:DMM:HOLD" -> if (query) reply(if (dmmHold) "1" else "0") else dmmHold = bArg() ?: dmmHold
+            "SYST:DMM:REL" -> if (query) reply(if (dmmRel) "1" else "0") else dmmRel = bArg() ?: dmmRel
+            "SYST:DMM:TEMP:UNIT" -> if (query) reply(tempUnit) else if (arg.isNotEmpty()) tempUnit = arg.uppercase().take(1)
             "SYST:DMM:TEMP:TYPE" -> if (query) reply(tcType) else if (arg.length == 1) tcType = arg.uppercase()
 
             "RUN" -> { running = true; singleArmed = false; if (sweep == "SING") sweep = "AUTO" }
             "STOP" -> running = false
             "SING" -> { running = true; singleArmed = true }
             "TFOR", "TRIG:FORC" -> seq++
-            "AUT", "AUTO" -> {
-                timeScale = 500e-6
-                if (demoPartActive()) {
-                    timeScale = 100e-6
-                    chOffset[0] = -1.65; chOffset[1] = -1.65; trigLevel = 1.65
-                } else {
-                    chScale[0] = 0.5; chScale[1] = 1.0
-                    chOffset[0] = 0.0; chOffset[1] = -1.5; trigLevel = 0.0
-                }
-                triggerPos = 50.0; trigSource = 1
-            }
+            "AUTO" -> if (arg.isNotEmpty()) {
+                // DMM profile 的 AUTO 1/0：自动量程
+                dmmAuto = bArg() ?: true
+                if (dmmAuto) dmmRange = 1
+            } else autoSetupDemo()
+            "AUT" -> autoSetupDemo()
             "TIM:SCAL" -> if (query) reply(num(timeScale)) else dArg()?.let {
                 if (it >= 1e-8 && it <= 20) timeScale = it else error(-222, "数据超出范围") }
             "TIM:OFFS" -> if (query) reply(num((0.5 - triggerPos / 100.0) * 10 * timeScale)) else dArg()?.let {
@@ -243,40 +253,99 @@ class DemoTransport : Transport {
             "WAV:PRE" -> reply(preamble(wavSource, if (wavPoints == 0) 0 else bppCount(), effectiveCount(),
                 sampleInterval() * (if (wavPoints == 0) 1 else stride()), recordStart()))
             "WAV:FRAM", "WAV:VIEW", "WAV:ENV" -> replyBlock(frameBlock())
+            "WAV:DATA" -> replyBlock(rawBlock())
             "WAV:MEAS" -> reply(measurements())
 
-            // 万用表
-            "DMM:FUNC" -> reply("\"$dmmFunction\"")
+            // 万用表（DMM: 前缀由 handleLine 开头剥离）
+            "DMM:FUNC" -> reply("\"${functionName(dmmFn)}\"")
             "DMM:MEAS" -> reply(num(dmmValue()))
-            "DMM:AUTO" -> { dmmAuto = true; dmmRange = 0 }
+            "DMM:AUTO" -> { dmmAuto = true; dmmRange = 1 }
             "DMM:RANG" -> { dmmAuto = false; arg.toIntOrNull()?.let { dmmRange = it } }
+            "RANG" -> if (query) reply(dmmRange.toString()) else {
+                dmmAuto = false; arg.toIntOrNull()?.let { dmmRange = it }
+            }
+            "FUNC2" -> if (query) reply(if (secondaryOn) "FREQ" else "NONE") else secondaryOn = arg.uppercase().startsWith("FREQ")
 
             // 信号源
-            "SOUR:FUNC" -> if (query) reply(genShape) else genShape = arg.uppercase().take(3).let { if (it == "POS") "POS" else it }
+            "SOUR:FUNC" -> if (query) reply(genShape) else genShape = arg.uppercase().take(4).let {
+                if (it == "HALF") "HALF" else it.take(3) }
             "SOUR:FREQ" -> if (query) reply(num(genFreq)) else dArg()?.let { genFreq = it }
             "SOUR:VOLT" -> if (query) reply(num(genAmp)) else dArg()?.let { genAmp = it }
             "SOUR:PULS:DCYC" -> if (query) reply(num(genDuty)) else dArg()?.let { genDuty = it }
-            "OUTP" -> if (query) reply(if (genOn) "ON" else "OFF") else genOn = bArg() ?: genOn
+            "OUTP" -> if (query) reply(if (genOn) "1" else "0") else genOn = bArg() ?: genOn
             "SOUR:LEV:PROF" -> if (query) reply(levelProfile) else levelProfile = arg.uppercase().take(4)
+            "SOUR:LEV:LOW" -> if (query) reply("0") else Unit
+            "SOUR:LEV:HIGH" -> if (query) reply("4095") else Unit
+            "SOUR:LEV:PATH" -> reply("DAC")
+            "SOUR:SQU:DRIV" -> if (query) reply("FACT") else Unit
+            "OUTP:STAR" -> if (query) reply("OFF") else Unit
             "SOUR:ARB:DATA" -> Unit
             else -> if (query) reply("NAN")
         }
     }
 
     private fun handleDmmConfig(arg: String, query: Boolean) {
-        if (query) { reply("\"$dmmFunction\""); return }
-        dmmFunction = when {
-            arg.startsWith("VOLT:AC", true) || arg.startsWith("VOLTAC", true) -> "VOLT AC"
-            arg.startsWith("VOLT", true) -> "VOLT"
-            arg.startsWith("CURR:AC", true) || arg.startsWith("CURRAC", true) -> "CURR AC"
-            arg.startsWith("CURR", true) -> "CURR"
-            arg.startsWith("RES", true) -> "RES"
-            arg.startsWith("CONT", true) -> "CONT"
-            arg.startsWith("DIOD", true) -> "DIOD"
-            arg.startsWith("CAP", true) -> "CAP"
-            arg.startsWith("TEMP", true) -> "TEMP"
-            else -> dmmFunction
+        if (query) { reply("\"${functionName(dmmFn)}\""); return }
+        dmmFn = when {
+            arg.startsWith("VOLT:AC", true) || arg.startsWith("MVOL:AC", true) -> 1
+            arg.startsWith("VOLT", true) || arg.startsWith("MVOL", true) -> 0
+            arg.startsWith("RES", true) -> 2
+            arg.startsWith("CONT", true) -> 3
+            arg.startsWith("DIOD", true) -> 4
+            arg.startsWith("CAP", true) -> 5
+            arg.startsWith("CURR:AC", true) || arg.startsWith("MCUR:AC", true) -> 7
+            arg.startsWith("CURR", true) || arg.startsWith("MCUR", true) -> 6
+            arg.startsWith("TEMP", true) -> 12
+            else -> dmmFn
         }
+        if (arg.startsWith("MVOL", true)) dmmFn = if (arg.contains("AC", true)) 9 else 8
+        if (arg.startsWith("MCUR", true)) dmmFn = if (arg.contains("AC", true)) 11 else 10
+        dmmSeq++
+    }
+
+    private fun functionName(i: Int) = when (i) {
+        0 -> "VOLT"; 1 -> "VOLT AC"; 2 -> "RES"; 3 -> "CONT"; 4 -> "DIOD"
+        5 -> "CAP"; 6 -> "CURR"; 7 -> "CURR AC"; 8 -> "VOLT"; 9 -> "VOLT AC"
+        10 -> "CURR"; 11 -> "CURR AC"; 12 -> "TEMP"; else -> "VOLT"
+    }
+
+    private fun dmmResult(): String {
+        dmmSeq++
+        val v = dmmValue()
+        val secondary = if (secondaryOn && !dmmHold) num(120.5) else "NAN"
+        return listOf(dmmFn.toString(), num(v), "0", secondary,
+            if (secondaryOn) "5" else "0", dmmRange.toString(),
+            if (dmmAuto) "1" else "0", if (dmmHold) "1" else "0",
+            if (dmmRel) "1" else "0", dmmSeq.toString(), "0").joinToString(",")
+    }
+
+    /** WAV:DATA? 返回当前窗口的原始字节（整段记录，POIN 0）。 */
+    private fun rawBlock(): ByteArray {
+        val n = if (wavPoints == 0) memDepth else effectiveCount()
+        val count = minOf(n, 65536)
+        val bos = ByteArrayOutputStream()
+        val dt = sampleInterval() * (if (wavPoints == 0) 1 else stride())
+        val t0 = if (wavPoints == 0) recordStart() else recordStart() + (wavStart - 1) * sampleInterval()
+        val yi = yinc(wavSource)
+        val yo = (chOffset[wavSource - 1] / yi + 128.0).toInt().coerceIn(0, 255)
+        for (i in 0 until count) {
+            val t = t0 + i * dt
+            val v = 1.6 * sin(2 * PI * signalFrequency1 * t)
+            bos.write((v / yi + yo).toInt().coerceIn(0, 255))
+        }
+        return bos.toByteArray()
+    }
+
+    private fun autoSetupDemo() {
+        timeScale = 500e-6
+        if (demoPartActive()) {
+            timeScale = 100e-6
+            chOffset[0] = -1.65; chOffset[1] = -1.65; trigLevel = 1.65
+        } else {
+            chScale[0] = 0.5; chScale[1] = 1.0
+            chOffset[0] = 0.0; chOffset[1] = -1.5; trigLevel = 0.0
+        }
+        triggerPos = 50.0; trigSource = 1
     }
 
     private fun demoPartActive() = false
@@ -370,14 +439,14 @@ class DemoTransport : Transport {
             num(1.13), num(50.0), num(1000.0), "0", num(1000.0), num(3.2), num(1.6), num(-1.6), "0", "NONE").joinToString(",")
     }
 
-    private fun dmmValue(): Double = when (dmmFunction) {
-        "VOLT", "VOLT AC" -> 3.298 + 0.0005 * random.nextGaussian()
-        "CURR", "CURR AC" -> 0.01234 + 1e-5 * random.nextGaussian()
-        "RES" -> 101.7 + 0.02 * random.nextGaussian()
-        "CONT" -> 0.4 + 0.01 * random.nextGaussian()
-        "DIOD" -> 0.621 + 0.0005 * random.nextGaussian()
-        "CAP" -> 1.02e-6 + 1e-9 * random.nextGaussian()
-        "TEMP" -> 25.3 + 0.05 * random.nextGaussian()
+    private fun dmmValue(): Double = when (dmmFn) {
+        0, 1, 8, 9 -> 3.298 + 0.0005 * random.nextGaussian()
+        6, 7, 10, 11 -> 0.01234 + 1e-5 * random.nextGaussian()
+        2 -> 101.7 + 0.02 * random.nextGaussian()
+        3 -> 0.4 + 0.01 * random.nextGaussian()
+        4 -> 0.621 + 0.0005 * random.nextGaussian()
+        5 -> 1.02e-6 + 1e-9 * random.nextGaussian()
+        12 -> 25.3 + 0.05 * random.nextGaussian()
         else -> 1.0
     }
 }

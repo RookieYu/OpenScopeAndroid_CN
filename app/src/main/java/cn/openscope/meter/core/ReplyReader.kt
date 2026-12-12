@@ -90,6 +90,9 @@ class ReplyReader(private val transport: Transport) {
             length = length * 10 + d
         }
         if (length > 64L * 1024 * 1024) throw IllegalStateException("二进制块过大: $length")
+        // zoyi_gui 等块尾的 LF 到齐才交付，避免半块被当成完整帧。
+        // 若固件发 CRLF，多出的 CR 由下一次 readReply 作为空行跳过。
+        need(2 + digits + length.toInt() + 1)
         start += 2 + digits
         val out = ByteArray(length.toInt())
         var got = 0
@@ -99,6 +102,7 @@ class ReplyReader(private val transport: Transport) {
             System.arraycopy(buf, start, out, got, n)
             start += n; got += n
         }
+        start++ // 块尾 LF
         return out
     }
 }

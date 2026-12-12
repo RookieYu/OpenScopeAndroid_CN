@@ -42,7 +42,7 @@ jobs:
         run: |
           mkdir -p dist
           APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
-          cp "$APK" "dist/OpenScopeCN-1.0.0.apk"
+          cp "$APK" "dist/OpenScopeCN-1.1.0.apk"
           ls -lh dist
 
       - uses: actions/upload-artifact@v4

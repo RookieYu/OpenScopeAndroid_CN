@@ -37,6 +37,8 @@ fun ToolsScreen(vm: AppViewModel) {
     val log by vm.log.collectAsState()
     val result by vm.scpiResult.collectAsState()
     val info by eng.info.collectAsState()
+    val parallel by vm.parallel.collectAsState()
+    val mode by vm.mode.collectAsState()
     var command by remember { mutableStateOf("") }
 
     Column(Modifier.fillMaxSize().background(Palette.background).verticalScroll(rememberScrollState())
@@ -55,6 +57,17 @@ fun ToolsScreen(vm: AppViewModel) {
                 DataRow("标识", info?.idn?.ifEmpty { "--" } ?: "--")
             }
         }
+
+        Spacer(Modifier.height(12.dp))
+        SectionTitle("会话模式（zoyi_gui）")
+        Text("当前仪表模式：${mode.label}。切换页面会发送 SYST:MODE；USB 下会等待仪表重新枚举。",
+            fontSize = 11.sp, color = Palette.textDim)
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+            ActionButton("并行会话 ${if (parallel) "开" else "关"}",
+                { vm.setParallel(!parallel) }, Modifier.weight(1f), active = parallel)
+        }
+        Text("并行会话相当于 zoyi_gui 的“切换模式时保持链路”（SYST:PAR ON），仅新版固件支持；关闭后需重新连接。",
+            fontSize = 10.sp, color = Palette.textDim)
 
         Spacer(Modifier.height(12.dp))
         SectionTitle("SCPI 控制台")

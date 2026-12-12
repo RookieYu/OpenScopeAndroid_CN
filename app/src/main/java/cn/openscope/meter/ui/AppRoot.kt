@@ -12,7 +12,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import cn.openscope.meter.AppViewModel
 import cn.openscope.meter.ConnectionState
+import cn.openscope.meter.Instrument
 
 enum class Tab(val label: String, val glyph: String) {
     SCOPE("示波器", "∿"), METER("万用表", "Ω"),
@@ -36,14 +37,18 @@ fun AppRoot(vm: AppViewModel) {
     var tab by remember { mutableStateOf(Tab.SCOPE) }
     val connected = connection is ConnectionState.Connected && vm.scopeEngine != null
 
-    // 进入万用表页时启动 DMM（发送 SYST:PAR ON 打开并行模式）。
-    // 真机若停留在示波器 profile，DMM:CONF 档位命令会返回 -113；必须先开并行模式。
-    DisposableEffect(tab, connected) {
-        if (connected && tab == Tab.METER) vm.startMeter()
-        onDispose {
-            if (tab == Tab.METER) vm.stopMeter()
-        }
+    // zoyi_gui 行为：页面对应仪表模式。USB 下切换模式会让仪表重启链路，
+    // 由 AppViewModel 发送 SYST:MODE 并等待重新枚举；无线/并行会话则直接切模式。
+    val instrument = when (tab) {
+        Tab.SCOPE -> Instrument.SCOPE
+        Tab.METER -> Instrument.METER
+        Tab.GENERATOR -> Instrument.GENERATOR
+        Tab.TOOLS -> null
     }
+    LaunchedEffect(tab, connected) {
+        if (connected) instrument?.let { vm.setInstrument(it) }
+    }
+    val switching by vm.switching.collectAsState()
 
     if (!connected) {
         ConnectScreen(vm)
@@ -78,6 +83,12 @@ fun AppRoot(vm: AppViewModel) {
                 Tab.METER -> MeterScreen(vm)
                 Tab.GENERATOR -> GeneratorScreen(vm)
                 Tab.TOOLS -> ToolsScreen(vm)
+            }
+            switching?.let { msg ->
+                Box(Modifier.fillMaxSize().background(Palette.background.copy(alpha = 0.85f)),
+                    contentAlignment = Alignment.Center) {
+                    Text(msg, color = Palette.accent, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
     }

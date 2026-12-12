@@ -2,7 +2,7 @@
 
 面向 ZOYI ZT703S / ZT706S 等 OpenOSC 固件的**全中文安卓上位机**。参考 Flavio Morsoletto（[@fletto2](https://github.com/fletto2)）的 `zoyi_gui` 桌面端的通信实现与界面布局，重新设计了一套简洁的 Kotlin + Jetpack Compose 应用，术语采用电子测量领域的规范中文表达。
 
-本项目是 [OpenOSC-Android](https://github.com/smokkelaar/OpenOSC-Android) 的中文重写版，原项目作者为 **Sebastiaan Laro-Tol（GitHub: [@smokkelaar](https://github.com/smokkelaar)）**。本项目在协议实现与界面设计上大量借鉴了他的工作，在此向原作者致以诚挚谢意（详见文末「致谢」）。
+协议实现以 [fletto2/zoyi_gui](https://github.com/fletto2/zoyi_gui) 为唯一蓝本（逐字段状态轮询、`SYST:MODE` 模式切换、`SYST:DMM:RES?` 万用表读数、`WAV:FRAM?` 成帧等）。[OpenOSC-Android](https://github.com/smokkelaar/OpenOSC-Android) 是本项目最初的中文改写起点，其作者为 **Sebastiaan Laro-Tol（GitHub: [@smokkelaar](https://github.com/smokkelaar)）**；由于该项目自身的协议实现存在偏差，本次重写已转而严格按 `zoyi_gui` 对齐。原作者的贡献仍在此致谢（详见文末「致谢」）。
 
 ---
 
@@ -12,8 +12,8 @@
 | --- | --- |
 | 连接 | 演示模式（无需硬件）、USB-C OTG（免驱动）、Wi-Fi（TCP 5025） |
 | 示波器 | 实时双通道波形、时基/垂直档位 1-2-5 步进、触发源/边沿/电平/模式、板载测量值（频率/峰峰值/有效值/周期/占空比）、余辉、双击自动设置 |
-| 万用表 | 直流/交流电压、直流/交流电流、电阻、通断、二极管、电容、温度；自动/手动量程、REL 相对值、HOLD 保持、趋势图 |
-| 信号源 | 正弦/方波/三角/斜坡/脉冲波形、频率、电压幅度或电平预设（DED/LOW/HIGH/CUST）、占空比、输出开关 |
+| 万用表 | zoyi_gui 同款 13 档（直流/交流电压、毫伏、电阻、通断、二极管、电容、直流/交流电流、毫安、温度）；自动/手动量程、仪表 HOLD/REL、副读数、统计、趋势图 |
+| 信号源 | 正弦/方波/三角/半正弦/脉冲/斜坡波形、频率、DAC 电平预设（DED/LOW/HIGH/CUST）与高低电平码、占空比、方波驱动、输出开关 |
 | 工具 | 仪表信息、SCPI 控制台（查询/发送）、通信日志 |
 
 即使没有硬件，也可选择**演示模式**完整体验所有界面和交互——内置模拟器讲相同的 SCPI 协议子集，自动生成波形和读数。
@@ -71,12 +71,15 @@
 
 ## 通信协议
 
-实现基于经过验证的 SCPI 子集：
+完全照 `zoyi_gui` 的 SCPI 子集实现（不再使用 OpenOSC-Android 的 `ACQ:SETT?` / `ACQ:STAT?` / `DMM:FUNC?` / `DMM:MEAS?`）：
 
-- 文本查询/设置：`*IDN?`、`SYST:CAP?`、`ACQ:SETT?`、`ACQ:STAT?`、`TRIG:*`、`TIM:*`、`CHAN*:*` 等。
-- 波形获取：先 `WAV:SNAP` 触发快照，再用 IEEE 488.2 定长块（`#9<9位长度><数据>`）读取 `WAV:FRAM?`，负载格式为 `帧号,通道数` + 每通道 `CHANn,<preamble>` + 码值数据。
-- 电压换算：`V = (码值 − yorg − yref) × yinc`，与桌面端 `zoyi_gui` 及原项目 `core` 模块一致。
-- 超时重同步：链路异常后用 `*ESE` 标记法重新对齐数据流。
+- **模式切换**：底部页面对应仪表模式。USB 下发送 `SYST:MODE SCOP|DMM|GEN` 后关闭链路并等待 USB 重新枚举；无线或 `SYST:PAR ON` 并行会话下只切换屏幕。并行会话中万用表档位命令加 `DMM:` 前缀，其余保持裸命令（否则固件返回 `-113`）。
+- **示波器状态**：连接后逐字段读取 21 条查询（`TIM:SCAL?`、`TRIG:EDGE:*`、`CHAN*:*` 等），运行中每帧间隙轮询一条；运行状态取 `TRIG:STAT?`（TD / WAIT / RUN / AUTO / STOP）。
+- **波形获取**：`WAV:SNAP` + `WAV:FRAM?` 的 IEEE 488.2 定长块（`#9<9位长度><数据>`），负载为 `帧号,通道数` + 每通道 `CHANn,<preamble>` + 码值；STOP 时用 `WAV:SEQ?` + 逐通道 `WAV:DATA?` 取整段记录。
+- **电压换算**：`V = (码值 − yorg − yref) × yinc`，每格 `80/3` 码值。
+- **万用表**：读 `SYST:DMM:RES?`（功能序号、主读数、状态、副读数、量程、自动/保持/相对、序号）、`SYST:DMM:STAT?`、`SYST:DMM:RANG:LIST?`；设置用 `CONF:*` / `AUTO` / `RANG` / `FUNC2` / `SYST:DMM:*`。
+- **信号源**：`SOUR:FUNC?/FREQ?/PULS:DCYC?/LEV:PROF?/LEV:LOW?/LEV:HIGH?/SQU:DRIV?/LEV:PATH?` 与 `OUTP?/OUTP:STAR?`，波形取值 `SIN/SQU/TRI/HALF/POS/RAMP`。
+- **超时重同步**：链路异常后用 `*ESE` 标记法重新对齐数据流。
 
 ---
 

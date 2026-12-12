@@ -13,8 +13,12 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 // ---------------------------------------------------------------------- 示波器引擎
+//
+// 命令、轮询字段、波形块格式均照 ui-free 的 zoyi_gui core/framepump.cpp 实现：
+// 逐字段查询状态、WAV:SNAP + WAV:FRAM? 取同一次采集的双通道块，
+// 停机后用 WAV:SEQ? + WAV:DATA? 取整段记录。
 
-/** 示波器采集循环，独立于界面。每帧用 WAV:SNAP + WAV:FRAM? 一次取回双通道数据。 */
+/** 示波器采集循环，独立于界面。 */
 class ScopeEngine(private val session: ScpiSession, private val scope: CoroutineScope) {
     private val _info = MutableStateFlow<DeviceInfo?>(null)
     private val _settings = MutableStateFlow<ScopeSettings?>(null)
@@ -39,21 +43,18 @@ class ScopeEngine(private val session: ScpiSession, private val scope: Coroutine
     @Volatile var firmwareMeasurements = false
 
     @Volatile private var windowDirty = true
-    @Volatile private var settingsDirty = true
     @Volatile private var deepFetched = false
     private var loopJob: Job? = null
     private var controlJob: Job? = null
-    private val controls = Channel<Control>(Channel.UNLIMITED)
-    private var lastSettingsMs = 0L
+    private val controls = Channel<String>(Channel.UNLIMITED)
+    private val fieldValues = MutableList(SCOPE_POLL_FIELDS.size) { "NAN" }
+    private var pollIndex = 0
+    private var lastPollMs = 0L
     private var lastStatusMs = 0L
     private var lastMeasMs = 0L
     private var lastSeq = -1L
     private var deepSeq = -1L
     private var lastSeqCheckMs = 0L
-
-    private sealed class Control {
-        class Cmd(val text: String, val affectsWindow: Boolean = true) : Control()
-    }
 
     fun start() {
         if (loopJob?.isActive == true) return
@@ -81,23 +82,19 @@ class ScopeEngine(private val session: ScpiSession, private val scope: Coroutine
 
     // ------------------------------------------------------------------ 控制命令
 
-    private fun send(cmd: String, affectsWindow: Boolean = true) {
-        controls.trySend(Control.Cmd(cmd, affectsWindow))
-    }
+    private fun send(cmd: String) { controls.trySend(cmd) }
 
-    fun run() { send("RUN"); _status.value = _status.value?.copy(triggerState = "RUN") ?: ScopeStatus("RUN"); deepFetched = false }
+    fun run() { send("RUN"); deepFetched = false }
     fun stopAcq() = send("STOP")
     fun single() { send("SING"); deepFetched = false }
     fun autoSetup() = send("AUT")
-    fun force() {
-        if (_status.value?.stopped == true) return
-        send("TFOR", affectsWindow = false)
-    }
+    fun force() = send("TFOR")
 
     fun setTimeScale(s: Double) {
         val v = Ladders.nearestTime(s).coerceIn(1e-8, 20.0)
-        optimistic { it.copy(timeScale = v) }
+        optimistic { it.copy(timeScale = v, timeOffset = (0.5 - it.triggerPosition / 100.0) * 10.0 * v) }
         send("TIM:SCAL ${Units.scpi(v)}")
+        windowDirty = true
     }
     fun stepTimeScale(dir: Int) {
         val cur = _settings.value?.timeScale ?: return
@@ -106,15 +103,19 @@ class ScopeEngine(private val session: ScpiSession, private val scope: Coroutine
     fun setTriggerPosition(pct: Double) {
         val p = pct.coerceIn(0.0, 100.0)
         optimistic { it.copy(triggerPosition = p, timeOffset = (0.5 - p / 100.0) * 10.0 * it.timeScale) }
-        send("TRIG:POS ${Units.scpi((p * 10).roundToInt() / 10.0)}")
+        // zoyi_gui：TRIG:POS 与 TIM:OFFS 是同一个旋钮，改的是 TIM:OFFS。
+        send("TIM:OFFS ${Units.scpi((0.5 - p / 100.0) * 10.0 * (_settings.value?.timeScale ?: 1.0))}")
+        windowDirty = true
     }
     fun setChannelEnabled(ch: Int, on: Boolean) {
         optimisticChannel(ch) { it.copy(enabled = on) }
         send("CHAN$ch:DISP ${if (on) "ON" else "OFF"}")
+        windowDirty = true
     }
     fun setChannelScale(ch: Int, v: Double) {
         optimisticChannel(ch) { it.copy(scale = v) }
-        send("CHAN$ch:SCAL ${Units.scpi(v)}", affectsWindow = false)
+        send("CHAN$ch:SCAL ${Units.scpi(v)}")
+        windowDirty = true
     }
     fun stepChannelScale(ch: Int, dir: Int) {
         val cur = _settings.value?.channel(ch)?.scale ?: return
@@ -124,37 +125,37 @@ class ScopeEngine(private val session: ScpiSession, private val scope: Coroutine
         val scale = _settings.value?.channel(ch)?.scale ?: 1.0
         val c = v.coerceIn(-4 * scale, 4 * scale)
         optimisticChannel(ch) { it.copy(offset = c) }
-        send("CHAN$ch:OFFS ${Units.scpi(c)}", affectsWindow = false)
+        send("CHAN$ch:OFFS ${Units.scpi(c)}")
     }
     fun setCoupling(ch: Int, ac: Boolean) {
         optimisticChannel(ch) { it.copy(acCoupled = ac) }
-        send("CHAN$ch:COUP ${if (ac) "AC" else "DC"}", affectsWindow = false)
+        send("CHAN$ch:COUP ${if (ac) "AC" else "DC"}")
     }
     fun setProbe(ch: Int, factor: Double) {
         optimisticChannel(ch) { it.copy(probe = factor) }
-        send("CHAN$ch:PROB ${Units.scpi(factor)}", affectsWindow = false)
+        send("CHAN$ch:PROB ${Units.scpi(factor)}")
     }
     fun setTriggerSource(ch: Int) {
         optimistic { it.copy(triggerSource = ch) }
-        send("TRIG:EDGE:SOUR CHAN$ch", affectsWindow = false)
+        send("TRIG:EDGE:SOUR CHAN$ch")
     }
     fun setTriggerSlope(rising: Boolean) {
         optimistic { it.copy(triggerRising = rising) }
-        send("TRIG:EDGE:SLOP ${if (rising) "POS" else "NEG"}", affectsWindow = false)
+        send("TRIG:EDGE:SLOP ${if (rising) "POS" else "NEG"}")
     }
     fun setTriggerLevel(v: Double) {
         optimistic { it.copy(triggerLevel = v) }
-        send("TRIG:EDGE:LEV ${Units.scpi(v)}", affectsWindow = false)
+        send("TRIG:EDGE:LEV ${Units.scpi(v)}")
     }
     fun setNoiseReject(on: Boolean) {
         optimistic { it.copy(noiseReject = on) }
-        send("TRIG:EDGE:NREJ ${if (on) 1 else 0}", affectsWindow = false)
+        send("TRIG:EDGE:NREJ ${if (on) 1 else 0}")
     }
     fun setTriggerMode(mode: String) {
         optimistic { it.copy(triggerMode = mode) }
-        send("TRIG:MODE $mode", affectsWindow = false)
+        send("TRIG:MODE $mode")
     }
-    fun setMemoryDepth(points: Int) = send("ACQ:MDEP $points")
+    fun setMemoryDepth(points: Int) { send("ACQ:MDEP $points"); windowDirty = true }
 
     private fun optimistic(change: (ScopeSettings) -> ScopeSettings) {
         _settings.value?.let { _settings.value = change(it) }
@@ -164,89 +165,89 @@ class ScopeEngine(private val session: ScpiSession, private val scope: Coroutine
     }
 
     private suspend fun controlLoop() {
-        val pending = ArrayDeque<Control>()
-        while (true) {
-            if (pending.isEmpty()) pending.addLast(controls.receive())
-            while (true) pending.addLast(controls.tryReceive().getOrNull() ?: break)
-            val c = pending.removeFirst()
+        while (currentCoroutineContext().isActive) {
+            val cmd = controls.receive()
             try {
-                when (c) {
-                    is Control.Cmd -> {
-                        session.command(c.text, checkError = true)
-                        settingsDirty = true
-                        if (c.affectsWindow) windowDirty = true
-                    }
-                }
+                session.commandResult(cmd)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                session.note("! 命令 '${(c as Control.Cmd).text}' 失败: ${e.message}")
+                session.note("! 命令 '$cmd' 失败: ${e.message}")
             }
         }
     }
 
-    // ------------------------------------------------------------------ 采集
+    // ------------------------------------------------------------------ 连接与状态
 
     private suspend fun connect() {
-        val idn = session.query("*IDN?") ?: throw IllegalStateException("*IDN? 无应答")
-        val cap = session.query("SYST:CAP?")
+        val idn = session.query("*IDN?", 5000L) ?: throw IllegalStateException("*IDN? 无应答")
+        val cap = session.query("SYST:CAP?", 3000L)
         _info.value = Parsers.parseDeviceInfo(idn, cap)
-        // 固件若声明支持 MEAS，则周期性读取板载测量结果（频率/峰峰值/有效值等）
         firmwareMeasurements = !cap.isNullOrEmpty() && cap.contains("MEAS", ignoreCase = true)
         session.note(". 已连接: $idn")
         session.command("*CLS")
-        readSettings()
+        val peak = session.query("WAV:POIN:MODE?")?.let { !it.equals("NAN", true) } ?: false
+        val setup = mutableListOf("WAV:MODE RAW", "WAV:FORM BYTE")
+        if (peak) setup += "WAV:POIN:MODE PEAK"
+        session.commands(setup)
+        readAllSettings()
         readStatus()
-        val peak = session.query("WAV:POIN:MODE?")?.let { it != "NAN" } ?: false
-        session.commands(buildList {
-            add("WAV:MODE RAW"); add("WAV:FORM BYTE")
-            if (peak) add("WAV:POIN:MODE PEAK")
-        })
         windowDirty = true
         deepFetched = false
     }
 
-    private suspend fun readSettings() {
-        var line = session.query("ACQ:SETT?")
-        if (line == null || line == "NAN") {
-            line = Parsers.SETTINGS_FIELDS.map { session.query(it) ?: "NAN" }.joinToString("|")
+    private suspend fun readAllSettings() {
+        for (i in SCOPE_POLL_FIELDS.indices) {
+            fieldValues[i] = session.query(SCOPE_POLL_FIELDS[i], 1200L) ?: "NAN"
         }
-        Parsers.parseSettings(line)?.let { s ->
-            val old = _settings.value
-            _settings.value = s
-            lastSettingsMs = now()
-            settingsDirty = false
-            if (old == null || old.timeScale != s.timeScale || old.triggerPosition != s.triggerPosition ||
-                old.memoryDepth != s.memoryDepth || old.channel(1).enabled != s.channel(1).enabled ||
-                old.channel(2).enabled != s.channel(2).enabled) {
-                windowDirty = true
-                deepFetched = false
-            }
+        publishSettings()
+        lastPollMs = now()
+    }
+
+    /** 每帧间隙只问一个字段，一秒多轮完一圈；与 framepump 的轮询节拍一致。 */
+    private suspend fun pollOneSetting() {
+        val i = pollIndex++ % SCOPE_POLL_FIELDS.size
+        val v = session.query(SCOPE_POLL_FIELDS[i], 1200L)
+        if (v != null && v.isNotEmpty()) {
+            fieldValues[i] = v.trim()
+            publishSettings()
+        }
+        lastPollMs = now()
+    }
+
+    private fun publishSettings() {
+        val s = scopeSettingsFrom(fieldValues)
+        val old = _settings.value
+        _settings.value = s
+        if (old == null || old.timeScale != s.timeScale || old.triggerPosition != s.triggerPosition ||
+            old.memoryDepth != s.memoryDepth || old.channel(1).enabled != s.channel(1).enabled ||
+            old.channel(2).enabled != s.channel(2).enabled) {
+            windowDirty = true
+            deepFetched = false
         }
     }
 
     private suspend fun readStatus() {
-        var line = session.query("ACQ:STAT?")
-        if (line == null || line == "NAN") {
-            line = Parsers.STATUS_FIELDS.map { session.query(it) ?: "NAN" }.joinToString("|")
+        val state = session.query("TRIG:STAT?", 1500L)
+        if (!state.isNullOrEmpty() && !state.equals("NAN", true)) {
+            val prevStopped = _status.value?.stopped ?: false
+            Parsers.parseStatus(state)?.let {
+                _status.value = it.copy(sampleRate = Parsers.num(fieldValues[7]))
+                if (prevStopped && !it.stopped) deepFetched = false
+            }
         }
-        val prevStopped = _status.value?.stopped ?: false
-        Parsers.parseStatus(line)?.let {
-            _status.value = it
-            lastStatusMs = now()
-            if (prevStopped && !it.stopped) deepFetched = false
-        }
+        lastStatusMs = now()
     }
 
     private suspend fun readRecordInfo(): RecordInfo? {
         session.command("WAV:POIN 0")
-        val pre = session.query("WAV:PRE?")?.let { Preamble.parse(it) } ?: return null
-        val start = pre.xorig
-        return RecordInfo(pre.points, pre.xinc, start)
+        val pre = session.query("WAV:PRE?", 4000L)?.let { Preamble.parse(it) } ?: return null
+        return RecordInfo(pre.points, pre.xinc, pre.xorig)
     }
 
     data class RecordInfo(val count: Int, val sampleInterval: Double, val start: Double)
 
+    /** 屏幕窗口：触发点在 POS% 处，两侧留半个屏幕余量给 sinc 重建。 */
     private suspend fun applyWindow(): Boolean {
         val s = _settings.value ?: return false
         val rec = readRecordInfo() ?: return false
@@ -258,9 +259,13 @@ class ScopeEngine(private val session: ScpiSession, private val scope: Coroutine
         if (n + 2 * margin > pointsCap) margin = maxOf(16, (pointsCap - n) / 2)
         val first = (firstWin - margin).coerceIn(1, rec.count)
         val last = (firstWin + n - 1 + margin).coerceIn(first, rec.count)
-        val count = last - first + 1
-        val points = if (count <= pointsCap) 0 else pointsCap
-        session.commands(listOf("WAV:STAR $first", "WAV:STOP $last", "WAV:POIN $points"))
+        val points = if (last - first + 1 <= pointsCap) 0 else pointsCap
+        val firstCh = if (s.channel(1).enabled) 1 else if (s.channel(2).enabled) 2 else 0
+        if (firstCh == 0) return false
+        session.commands(listOf(
+            "WAV:SOUR CHAN$firstCh", "WAV:STAR $first", "WAV:STOP $last", "WAV:POIN $points"))
+        // WAV:STAR? 作为屏障，确认窗口已生效。
+        session.query("WAV:STAR?", 1500L)
         windowDirty = false
         return true
     }
@@ -270,32 +275,35 @@ class ScopeEngine(private val session: ScpiSession, private val scope: Coroutine
         var rateClock = now()
         while (currentCoroutineContext().isActive) {
             val t0 = now()
-            if (settingsDirty || t0 - lastSettingsMs > 1200) readSettings()
+            if (t0 - lastPollMs > 80) pollOneSetting()
             if (t0 - lastStatusMs > 400) readStatus()
 
-            val stopped = _status.value?.stopped == true
-            if (stopped) {
+            if (_status.value?.stopped == true) {
                 if (!deepFetched) deepFetched = deepFetch()
                 else {
                     delay(150)
                     if (deepSeq >= 0 && now() - lastSeqCheckMs > 500) {
                         lastSeqCheckMs = now()
-                        val seq = session.query("ACQ:FRAM?")?.toDoubleOrNull()?.toLong()
+                        val seq = session.query("WAV:SEQ?", 1500L)?.toDoubleOrNull()?.toLong()
                         if (seq != null && seq > 0 && seq != deepSeq) deepFetched = false
                     }
                 }
-                /* 停在 STOP 时也要定期刷新测量值 */
-                if (firmwareMeasurements && now() - lastMeasMs > 500) { lastMeasMs = now(); fetchMeasurements() }
+                if (firmwareMeasurements && now() - lastMeasMs > 500) {
+                    lastMeasMs = now(); fetchMeasurements()
+                }
                 continue
             }
 
-            if (windowDirty) { if (!applyWindow()) { delay(200); continue } }
+            if (windowDirty && !applyWindow()) { delay(200); continue }
             val data = session.queryBlock("WAV:FRAM?", 8000L, before = listOf("WAV:SNAP"))
             if (data == null) { delay(40); windowDirty = true; continue }
-            val f = Parsers.parseFrameBlock(data) ?: run { windowDirty = true; continue }
+            val f = Parsers.parseFrameBlock(data)
+            if (f == null) { windowDirty = true; continue }
             if (f.seq != lastSeq) { lastSeq = f.seq; _frame.value = f; frames++ }
 
-            if (firmwareMeasurements && now() - lastMeasMs > 500) { lastMeasMs = now(); fetchMeasurements() }
+            if (firmwareMeasurements && now() - lastMeasMs > 500) {
+                lastMeasMs = now(); fetchMeasurements()
+            }
 
             val n = now()
             if (n - rateClock >= 1000) {
@@ -307,15 +315,26 @@ class ScopeEngine(private val session: ScpiSession, private val scope: Coroutine
         }
     }
 
+    /** STOP 后整段记录：SNAP + SEQ? 确认已有帧，再逐通道 STAR 1 / STOP N / PRE? / DATA?。 */
     private suspend fun deepFetch(): Boolean {
-        deepSeq = session.query("ACQ:FRAM?")?.toDoubleOrNull()?.toLong() ?: -1L
+        session.command("WAV:SNAP")
+        deepSeq = session.query("WAV:SEQ?", 3000L)?.toDoubleOrNull()?.toLong() ?: -1L
+        if (deepSeq < 0) return false
         val rec = readRecordInfo() ?: return false
-        val enabled = _settings.value?.channels?.count { it.enabled } ?: 2
-        val budget = 65536 / maxOf(1, enabled)
-        val points = if (rec.count <= budget) 0 else budget
-        session.commands(listOf("WAV:STAR 1", "WAV:STOP ${rec.count}", "WAV:POIN $points"))
-        val data = session.queryBlock("WAV:FRAM?", 15000L, before = listOf("WAV:SNAP")) ?: return false
-        val f = Parsers.parseFrameBlock(data, FrameKind.RECORD) ?: return false
+        val enabled = _settings.value?.channels?.mapIndexedNotNull { i, c -> if (c.enabled) i + 1 else null }
+            .orEmpty()
+        if (enabled.isEmpty()) return false
+        val traces = ArrayList<Trace>(enabled.size)
+        for (ch in enabled) {
+            session.commands(listOf(
+                "WAV:SOUR CHAN$ch", "WAV:STAR 1", "WAV:STOP ${rec.count}", "WAV:POIN 0"))
+            val pre = session.query("WAV:PRE?", 4000L)?.let { Preamble.parse(it) } ?: continue
+            val data = session.queryBlock("WAV:DATA?", 15000L) ?: continue
+            val t = Parsers.parseRawSamples(data, pre)
+            traces += Trace(ch, t.pre, t.min, t.max)
+        }
+        if (traces.isEmpty()) return false
+        val f = Frame(deepSeq, traces, FrameKind.RECORD)
         _record.value = f
         _frame.value = f
         return true
@@ -324,151 +343,182 @@ class ScopeEngine(private val session: ScpiSession, private val scope: Coroutine
     private suspend fun fetchMeasurements() {
         val ch = _settings.value?.triggerSource ?: 1
         session.command("WAV:SOUR CHAN$ch")
-        session.query("WAV:MEAS? SCR")?.let { Parsers.parseMeasurements(it)?.let { m -> _meas.value = m } }
+        session.query("WAV:MEAS?", 2000L)?.let { Parsers.parseMeasurements(it)?.let { m -> _meas.value = m } }
     }
 
     private fun now() = System.currentTimeMillis()
 }
 
 // ---------------------------------------------------------------------- 万用表控制
+//
+// 完全采用 zoyi_gui/ui/dmmpanel.cpp 的命令与数据模型：
+// SYST:DMM:RES? / STAT? / RANG:LIST? 读数，CONF:* / AUTO / RANG / FUNC2 设置。
+// 只有并行会话（SYST:PAR ON）下，DMM 档位类命令才加 DMM: 前缀。
 
 class MeterControl(private val session: ScpiSession, private val scope: CoroutineScope) {
     private val _reading = MutableStateFlow<MeterReading?>(null)
+    private val _stats = MutableStateFlow<DmmStats?>(null)
+    private val _ranges = MutableStateFlow<DmmRanges>(DmmRanges())
     private val _history = MutableStateFlow<List<Double>>(emptyList())
     private val _error = MutableStateFlow<String?>(null)
     private val _rel = MutableStateFlow<Double?>(null)
     private val _hold = MutableStateFlow(false)
+    private val _ready = MutableStateFlow(false)
 
     val reading: StateFlow<MeterReading?> = _reading
+    val stats: StateFlow<DmmStats?> = _stats
+    val ranges: StateFlow<DmmRanges> = _ranges
     val history: StateFlow<List<Double>> = _history
     val error: StateFlow<String?> = _error
     val rel: StateFlow<Double?> = _rel
     val hold: StateFlow<Boolean> = _hold
+    val ready: StateFlow<Boolean> = _ready
 
     private var job: Job? = null
-    @Volatile private var parallelReady = false
+    @Volatile private var prefixed = false
+    private var lastFn = -1
+    private var lastStatMs = 0L
+
+    fun setPrefixed(on: Boolean) { prefixed = on }
 
     fun start(intervalMs: Long = 250) {
         if (job?.isActive == true) return
-        parallelReady = false
         job = scope.launch {
             try {
-                // 真机在示波器 profile 下，DMM:CONF 会返回 -113。必须先开启并行模式，
-                // 让万用表与信号源在同一会话中可用（原项目进入万用表页时也这样做）。
-                session.command("SYST:PAR ON", checkError = true)
-                // 确认固件已锁定并行模式；ZT703S 从 DMM profile 开启时可能重新枚举，
-                // 这里用 SYST:PAR? 读回，未就绪则重试（最多约 3 秒）。
-                var tries = 0
-                while (isActive && tries < 10 && session.query("SYST:PAR?")?.trim() != "1") {
-                    tries++
-                    delay(300)
-                }
-                parallelReady = session.query("SYST:PAR?")?.trim() == "1"
+                _ready.value = true
+                session.query("SYST:DMM:TEMP:UNIT?", 1500L)
                 while (isActive) {
-                    val fnName = session.query("DMM:FUNC?")
-                    val raw = session.query("DMM:MEAS?")
-                    val v = Parsers.num(raw)
-                    val overload = v != null && v >= 1e8
-                    val func = Parsers.meterFunction(fnName)
-                    _reading.value = MeterReading(func, if (overload) null else v, overload, fnName?.trim()?.trim('"') ?: "")
-                    if (v != null && !overload && !_hold.value) {
-                        _history.value = (_history.value + v).takeLast(300)
+                    val line = session.query("SYST:DMM:RES?", 2500L)
+                    if (!line.isNullOrEmpty()) {
+                        Parsers.parseDmmResult(line)?.let { r ->
+                            if (r.function?.index != lastFn) {
+                                lastFn = r.function?.index ?: -1
+                                refreshRanges(r.function)
+                                _history.value = emptyList()
+                            }
+                            _reading.value = r
+                            _hold.value = r.hold
+                            val v = if (r.overload) null else r.value
+                            if (v != null && !r.hold && _rel.value == null) {
+                                _history.value = (_history.value + v).takeLast(600)
+                            }
+                        }
+                    }
+                    if (now() - lastStatMs > 1000) {
+                        lastStatMs = now()
+                        session.query("SYST:DMM:STAT?", 1500L)?.let {
+                            Parsers.parseDmmStats(it)?.let { s -> _stats.value = s }
+                        }
                     }
                     delay(intervalMs)
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { _error.value = e.message }
+            finally { _ready.value = false }
         }
     }
 
-    fun stop() { job?.cancel(); job = null; parallelReady = false }
-
-    /** 等待并行模式就绪；尚未启动 meter 时先启动它。 */
-    private suspend fun ensureReady(): Boolean {
-        if (job?.isActive != true) start()
-        repeat(40) { if (parallelReady) return true; delay(100) }
-        return parallelReady
+    private suspend fun refreshRanges(fn: MeterFunction?) {
+        val line = session.query("SYST:DMM:RANG:LIST?", 2000L) ?: return
+        _ranges.value = Parsers.parseDmmRanges(line, fn?.unit ?: "",
+            noPrefix = fn == MeterFunction.TEMP)
     }
 
-    fun select(fn: MeterFunction) {
-        _history.value = emptyList()
-        _rel.value = null
-        // 固件拒绝远程切换到温度档（-221），只能由仪表自身的档位旋钮选择，App 跟随显示。
-        if (fn == MeterFunction.TEMP) {
-            _error.value = "温度档请在仪表上用档位旋钮选择，本 App 会跟随显示。"
-            return
-        }
+    fun stop() { job?.cancel(); job = null; lastFn = -1; _ready.value = false }
+
+    /** DMM 档位命令：并行会话下加 DMM: 前缀；SYST:* 永不前缀（与 zoyi_gui 一致）。 */
+    private fun prefixedDmm(cmd: String) = if (prefixed) "DMM:$cmd" else cmd
+
+    private fun set(cmd: String, clearHistory: Boolean = false) {
+        if (clearHistory) { _history.value = emptyList(); _rel.value = null }
         scope.launch {
-            if (!ensureReady()) {
-                _error.value = "万用表未就绪：无法开启并行模式，请检查连接后重试。"
-                return@launch
-            }
-            val errs = session.operation(fn.configure)
-            if (errs.isNotEmpty()) {
-                _error.value = "${fn.label}: ${errs.first()}"
-            } else {
-                _error.value = null
-                // 档位切换后主动刷新一次读数，避免界面停留在旧档位
-                session.query("DMM:FUNC?")?.let { name ->
-                    val v = Parsers.num(session.query("DMM:MEAS?"))
-                    _reading.value = MeterReading(
-                        Parsers.meterFunction(name), v, v != null && v >= 1e8,
-                        name.trim().trim('"'))
-                }
+            val errs = session.commandResult(cmd)
+            _error.value = errs.firstOrNull()
+            session.query("SYST:DMM:RES?", 2500L)?.let {
+                Parsers.parseDmmResult(it)?.let { r -> _reading.value = r }
             }
         }
     }
-    fun autoRange() { scope.launch { if (ensureReady()) session.operation("DMM:AUTO") } }
-    fun range(index: Int) { scope.launch { if (ensureReady()) session.operation("DMM:RANG $index") } }
+
+    fun select(fn: MeterFunction) = set(prefixedDmm(fn.configure), clearHistory = true)
+    fun autoRange() = set(prefixedDmm("AUTO 1"))
+    fun manualRange(index: Int) = set(prefixedDmm("RANG $index"))
+    fun setHold(on: Boolean) = set("SYST:DMM:HOLD ${if (on) 1 else 0}")
+    fun setRelativeDevice(on: Boolean) = set("SYST:DMM:REL ${if (on) 1 else 0}")
+    fun setSecondaryFrequency(on: Boolean) = set(prefixedDmm("FUNC2 ${if (on) "FREQ" else "NONE"}"))
+    fun setTemperatureUnit(fahrenheit: Boolean) = set("SYST:DMM:TEMP:UNIT ${if (fahrenheit) "F" else "C"}")
+    fun resetStatistics() = set("SYST:DMM:STAT:RES")
+
+    /** 软件相对值（不写仪表，仅用于界面趋势）。 */
     fun setRelative() { _reading.value?.value?.let { _rel.value = it } }
     fun clearRelative() { _rel.value = null }
     fun toggleHold() {
-        _hold.value = !_hold.value
-        if (_hold.value) _history.value = emptyList()
+        val next = !_hold.value
+        _hold.value = next
+        if (next) _history.value = emptyList()
+        setHold(next)
     }
     fun clearError() { _error.value = null }
+
+    private fun now() = System.currentTimeMillis()
 }
 
 // ---------------------------------------------------------------------- 信号源控制
 
 class GeneratorControl(private val session: ScpiSession, private val scope: CoroutineScope) {
     private val _state = MutableStateFlow(GenState())
-    private val _voltsMode = MutableStateFlow<Boolean?>(null)
+    private val _pinMode = MutableStateFlow(false)
+    private val _voltsMode = MutableStateFlow<Boolean?>(false)
     private val _message = MutableStateFlow<String?>(null)
     val state: StateFlow<GenState> = _state
+    /** 兼容旧界面：ZOYI 信号源为 DAC 电平码，不是电压幅度。 */
     val voltsMode: StateFlow<Boolean?> = _voltsMode
+    val pinMode: StateFlow<Boolean> = _pinMode
     val message: StateFlow<String?> = _message
 
-    private suspend fun detectVolts(): Boolean {
-        _voltsMode.value?.let { return it }
+    private suspend fun detectPin(): Boolean {
         val cap = session.query("SYST:CAP?") ?: return false
         val gen = Regex("(?:^|,)GEN=([A-Z]+)").find(cap.uppercase())?.groupValues?.get(1)
-        val volts = gen?.let { it != "DAC" } ?: !Regex("MODEL=[^,]*703").containsMatchIn(cap.uppercase())
-        _voltsMode.value = volts
-        return volts
+        val pin = gen == "PIN"
+        _pinMode.value = pin
+        return pin
     }
 
     fun refresh() { scope.launch {
-        val volts = detectVolts()
+        val pin = detectPin()
         val shape = GenShape.parse(session.query("SOUR:FUNC?")) ?: _state.value.shape
         val freq = Parsers.num(session.query("SOUR:FREQ?")) ?: _state.value.frequency
-        val amp = if (volts) Parsers.num(session.query("SOUR:VOLT?")) else null
-        val duty = Parsers.num(session.query("SOUR:PULS:DCYC?"))
+        val duty = Parsers.num(session.query("SOUR:PULS:DCYC?")) ?: _state.value.duty
         val out = Parsers.bool(session.query("OUTP?")) ?: false
-        val level = if (!volts) session.query("SOUR:LEV:PROF?")?.trim()?.trim('"')?.take(4)?.uppercase() else null
-        _state.value = GenState(shape, freq, amp, duty, out, level)
+        val prof = session.query("SOUR:LEV:PROF?")?.trim()?.trim('"')?.uppercase()?.take(3) ?: "DED"
+        val low = Parsers.num(session.query("SOUR:LEV:LOW?"))?.toInt()
+        val high = Parsers.num(session.query("SOUR:LEV:HIGH?"))?.toInt()
+        val drive = session.query("SOUR:SQU:DRIV?")?.trim()?.uppercase().orEmpty()
+        val path = session.query("SOUR:LEV:PATH?")?.trim().orEmpty()
+        val startup = session.query("OUTP:STAR?")?.trim()?.uppercase().orEmpty()
+        _state.value = GenState(
+            shape = shape, frequency = freq, duty = duty, output = out,
+            level = if (prof in listOf("DED", "LOW", "HIGH", "CUST")) prof else "DED",
+            lowCode = low, highCode = high,
+            squareDrive = if (drive.startsWith("PWM")) "PWM" else "FACT",
+            path = path, startup = if (startup.startsWith("REST")) "REST" else "OFF")
     } }
 
-    fun setShape(shape: GenShape) = set(shape, "SOUR:FUNC ${shape.scpi}") { copy(shape = shape) }
-    fun setFrequency(hz: Double) = set(null, "SOUR:FREQ ${Units.scpi(hz)}") { copy(frequency = hz) }
-    fun setAmplitude(v: Double) = set(null, "SOUR:VOLT ${Units.scpi(v)}") { copy(amplitude = v) }
-    fun setDuty(pct: Double) = set(null, "SOUR:PULS:DCYC ${Units.scpi(pct)}") { copy(duty = pct) }
-    fun setOutput(on: Boolean) = set(null, "OUTP ${if (on) "ON" else "OFF"}") { copy(output = on) }
-    fun setLevel(profile: String) = set(null, "SOUR:LEV:PROF $profile") { copy(level = profile) }
+    fun setShape(shape: GenShape) = set("SOUR:FUNC ${shape.scpi}") { copy(shape = shape) }
+    fun setFrequency(hz: Double) = set("SOUR:FREQ ${Units.scpi(hz)}") { copy(frequency = hz) }
+    fun setDuty(pct: Double) = set("SOUR:PULS:DCYC ${Units.scpi(pct)}") { copy(duty = pct) }
+    fun setOutput(on: Boolean) = set("OUTP ${if (on) 1 else 0}") { copy(output = on) }
+    fun setLevel(profile: String) = set("SOUR:LEV:PROF $profile") { copy(level = profile) }
+    fun setLowCode(v: Int) = set("SOUR:LEV:LOW $v") { copy(lowCode = v) }
+    fun setHighCode(v: Int) = set("SOUR:LEV:HIGH $v") { copy(highCode = v) }
+    fun setSquareDrive(pwm: Boolean) = set("SOUR:SQU:DRIV ${if (pwm) "PWM" else "FACT"}") {
+        copy(squareDrive = if (pwm) "PWM" else "FACT")
+    }
+    fun setStartup(restore: Boolean) = set("OUTP:STAR ${if (restore) "REST" else "OFF"}") {
+        copy(startup = if (restore) "REST" else "OFF")
+    }
 
-    private fun set(
-        shape: GenShape?, cmd: String, change: GenState.() -> GenState
-    ) {
+    private fun set(cmd: String, change: GenState.() -> GenState) {
         _state.value = _state.value.change()
         scope.launch {
             val errs = session.commandResult(cmd)

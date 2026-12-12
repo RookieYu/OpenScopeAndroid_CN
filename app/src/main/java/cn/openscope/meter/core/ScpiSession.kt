@@ -2,6 +2,7 @@ package cn.openscope.meter.core
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -26,6 +27,14 @@ class ScpiSession(private val transport: Transport) {
     val description: String get() = transport.description
 
     fun note(line: String) { _log.tryEmit(line) }
+
+    /** 发送切换模式的命令后关闭链路：主机会重新枚举 USB，命令已写入即生效。 */
+    suspend fun commandThenClose(cmd: String) = mutex.withLock {
+        prepare()
+        send(listOf(cmd))
+        delay(300)
+        transport.close()
+    }
 
     /** 发送设置类命令。 */
     suspend fun command(cmd: String, checkError: Boolean = false) = mutex.withLock {
