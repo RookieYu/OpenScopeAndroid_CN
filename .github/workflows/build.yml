@@ -26,16 +26,12 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: 生成签名密钥
+      - name: 恢复签名密钥
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
         run: |
-          keytool -genkeypair -v -keystore app/openscope.jks \
-            -alias openscope -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass openscope123 -keypass openscope123 \
-            -dname "CN=OpenScopeCN, OU=Dev, O=OpenScopeCN, L=NA, ST=NA, C=CN" >/dev/null 2>&1
-          echo "===KEYSTORE_B64_BEGIN==="
-          base64 -w0 app/openscope.jks
-          echo ""
-          echo "===KEYSTORE_B64_END==="
+          echo "$KEYSTORE_B64" | base64 -d > app/openscope.jks
+          ls -l app/openscope.jks
 
       - name: 构建 Release APK
         run: |
