@@ -26,6 +26,17 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: 生成签名密钥
+        run: |
+          keytool -genkeypair -v -keystore app/openscope.jks \
+            -alias openscope -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass openscope123 -keypass openscope123 \
+            -dname "CN=OpenScopeCN, OU=Dev, O=OpenScopeCN, L=NA, ST=NA, C=CN" >/dev/null 2>&1
+          echo "===KEYSTORE_B64_BEGIN==="
+          base64 -w0 app/openscope.jks
+          echo ""
+          echo "===KEYSTORE_B64_END==="
+
       - name: 构建 Release APK
         run: |
           chmod +x ./gradlew
