@@ -79,11 +79,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init { appendLog("就绪。请选择连接方式。") }
 
-    fun connectDemo() = connect("演示模式", true) { DemoTransport() }
+    fun connectDemo() = connect("演示模式", true, factory = { DemoTransport() })
 
     fun connectWifi(host: String, port: Int = 5025) {
         val h = host.trim().ifEmpty { "192.168.4.1" }
-        connect("Wi-Fi $h:$port", false) { TcpTransport.connect(h, port) }
+        connect("Wi-Fi $h:$port", false, factory = { TcpTransport.connect(h, port) })
     }
 
     fun connectUsb() {
