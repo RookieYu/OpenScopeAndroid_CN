@@ -150,11 +150,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun detectMode(s: ScpiSession, expected: InstrumentMode?): InstrumentMode {
         val answer = s.query("SYST:MODE?", 2000L)?.trim()?.uppercase().orEmpty()
-        return expected ?: when {
+        return when {
             answer.startsWith("DMM") -> InstrumentMode.DMM
             answer.startsWith("GEN") -> InstrumentMode.GEN
             answer.startsWith("SCOP") -> InstrumentMode.SCOP
-            else -> InstrumentMode.SCOP
+            else -> expected ?: InstrumentMode.SCOP
         }
     }
 

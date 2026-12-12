@@ -56,5 +56,5 @@ jobs:
         run: |
           gh release delete dev-build --yes --cleanup-tag || true
           gh release create dev-build dist/*.apk --prerelease \
-            --title "示波万用表 开发版" \
-            --notes "中文示波万用表上位机。侧载安装：允许浏览器/文件管理器安装未知来源应用。"
+            --title "示波万用表 v1.1.0（zoyi_gui 协议对齐）" \
+            --notes "中文示波万用表上位机。v1.1.0 严格按 zoyi_gui 重写协议：SYST:MODE 模式切换、SYST:DMM:RES? 万用表读数、逐字段示波器轮询。侧载安装：允许浏览器/文件管理器安装未知来源应用。"
