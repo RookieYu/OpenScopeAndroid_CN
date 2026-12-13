@@ -42,7 +42,6 @@ fun ToolsScreen(vm: AppViewModel) {
     val screen = vm.screen
     val blanked by (screen?.blanked ?: kotlinx.coroutines.flow.flowOf(false)).collectAsState(false)
     val autoBlank by (screen?.autoBlank ?: kotlinx.coroutines.flow.flowOf(true)).collectAsState(true)
-    val originalBrightness by (screen?.original ?: kotlinx.coroutines.flow.flowOf<Int?>(null)).collectAsState(null)
     val screenSupported by (screen?.supported ?: kotlinx.coroutines.flow.flowOf(true)).collectAsState(true)
     val screenMsg by (screen?.message ?: kotlinx.coroutines.flow.flowOf<String?>(null)).collectAsState(null)
     var command by remember { mutableStateOf("") }
@@ -69,7 +68,7 @@ fun ToolsScreen(vm: AppViewModel) {
         Box(Modifier.fillMaxWidth().background(Palette.surface, RoundedCornerShape(10.dp))
             .border(1.dp, Palette.border, RoundedCornerShape(10.dp)).padding(12.dp)) {
             Column {
-                Text("当前状态：${if (blanked) "已熄灭" else "点亮"}　原始亮度：${originalBrightness?.let { "$it%" } ?: "--"}",
+                Text("当前状态：${if (blanked) "已熄灭" else "点亮"}　背光保存/恢复：由仪表固件负责",
                     fontSize = 12.sp, color = if (blanked) Palette.warn else Palette.text)
                 Spacer(Modifier.height(8.dp))
                 Row(Modifier.fillMaxWidth()) {
@@ -85,14 +84,14 @@ fun ToolsScreen(vm: AppViewModel) {
                 }
                 if (!screenSupported) {
                     Spacer(Modifier.height(6.dp))
-                    Text("仪表不支持背光设置，此功能不可用。", fontSize = 10.sp, color = Palette.error)
+                    Text("仪表固件不支持自动熄屏，请确认已刷入中文定制固件（v0.23.23+）。", fontSize = 10.sp, color = Palette.error)
                 }
                 screenMsg?.let {
                     Spacer(Modifier.height(6.dp))
                     Text(it, fontSize = 10.sp, color = Palette.textDim)
                 }
                 Spacer(Modifier.height(6.dp))
-                Text("说明：连接后通过固件原生命令熄灭仪表屏幕；点“点亮屏幕”可手动恢复。物理拔线时链路已断，固件不会自动恢复亮度，请重新连接后再点“点亮屏幕”。",
+                Text("说明：连接后 App 只发一条熄屏命令。仪表固件自己读取并保存当前背光、熄灭屏幕；数据线断开后固件自动恢复背光。背光值不写入设置、断电不丢失，物理拔线也能恢复。需配套中文定制固件。",
                     fontSize = 10.sp, color = Palette.textDim)
             }
         }

@@ -79,7 +79,7 @@
 - **电压换算**：`V = (码值 − yorg − yref) × yinc`，每格 `80/3` 码值。
 - **万用表**：读 `SYST:DMM:RES?`（功能序号、主读数、状态、副读数、量程、自动/保持/相对、序号）、`SYST:DMM:STAT?`、`SYST:DMM:RANG:LIST?`；设置用 `CONF:*` / `AUTO` / `RANG` / `FUNC2` / `SYST:DMM:*`。
 - **信号源**：`SOUR:FUNC?/FREQ?/PULS:DCYC?/LEV:PROF?/LEV:LOW?/LEV:HIGH?/SQU:DRIV?/LEV:PATH?` 与 `OUTP?/OUTP:STAR?`，波形取值 `SIN/SQU/TRI/HALF/POS/RAMP`。
-- **仪表屏幕**：按 [bve/OpenOSC](https://github.com/bve/OpenOSC) 固件的 settings 路径实现——`SYST:SET? "display.brightness"` 读取亮度、`SYST:SET "display.brightness",0` 熄灭屏幕。连接后记住原亮度并自动熄灭，工具页可手动点亮/熄灭，App 内主动断开时写回原亮度。**注意**：亮度是仪表持久设置，现版固件没有"USB 断开自动恢复亮度"的逻辑；物理拔线时链路已断，无法写回，需重新连接后手动点亮（刷新率与空闲唤醒由固件 `SYST:DISP:TIM` / `SYST:DISP:DIM` 管理，插着 USB 时固件会暂停空闲变暗）。
+- **仪表屏幕（连接自动熄屏）**：App 只发一条 `SYST:DISP:HOST ON`，背光的保存与断开恢复**全部由固件负责**。配套的[中文定制固件](https://github.com/RookieYu/OpenOSC-Firmware-CN)在连接时读取当前亮度并保存到运行内存（不写设置、不写 flash）、熄灭屏幕；数据线断开后固件自动恢复。**物理拔线也能恢复，断电重启绝不黑屏**——这是把逻辑放在固件的根本原因。工具页可手动点亮/熄灭或关闭自动熄屏。`SYST:DISP:HOST?` 可查询状态。旧版 `SYST:SET "display.brightness",0` 方案会改持久设置、导致拔线后永久黑屏，已废弃。
 - **超时重同步**：链路异常后用 `*ESE` 标记法重新对齐数据流。
 
 ---

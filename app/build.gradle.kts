@@ -4,8 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName = "1.2.0"
-val appVersionCode = 4
+val appVersionName = "1.2.1"
+val appVersionCode = 5
 
 android {
     namespace = "cn.openscope.meter"

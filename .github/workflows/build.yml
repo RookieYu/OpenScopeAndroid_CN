@@ -42,7 +42,7 @@ jobs:
         run: |
           mkdir -p dist
           APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
-          cp "$APK" "dist/OpenScopeCN-1.2.0.apk"
+          cp "$APK" "dist/OpenScopeCN-1.2.1.apk"
           ls -lh dist
 
       - uses: actions/upload-artifact@v4
@@ -56,5 +56,5 @@ jobs:
         run: |
           gh release delete dev-build --yes --cleanup-tag || true
           gh release create dev-build dist/*.apk --prerelease \
-            --title "示波万用表 v1.2.0（连接后自动熄屏）" \
-            --notes "中文示波万用表上位机。v1.2.0 新增：连接仪表后按固件原生命令 SYST:SET \"display.brightness\",0 自动熄灭仪表屏幕，工具页可手动点亮/熄灭、可关闭自动熄屏，App 内断开时自动恢复原亮度；含 v1.1.1 刷新与卡顿修复。侧载安装：允许浏览器/文件管理器安装未知来源应用。"
+            --title "示波万用表 v1.2.1（固件熄屏方案）" \
+            --notes "中文示波万用表上位机。v1.2.1：连接后只发一条 SYST:DISP:HOST ON，背光的保存与断开恢复全部由中文定制固件负责（物理拔线也能恢复，断电不黑屏）。需配套固件仓库 RookieYu/OpenOSC-Firmware-CN 的中文定制版；旧版 SYST:SET display.brightness 方案已废弃。含 v1.1.1 刷新与卡顿修复。侧载安装：允许未知来源应用。"

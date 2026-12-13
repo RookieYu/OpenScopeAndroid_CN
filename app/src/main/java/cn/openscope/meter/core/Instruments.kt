@@ -568,68 +568,51 @@ class GeneratorControl(private val session: ScpiSession, private val scope: Coro
 // 固件没有"USB 断开自动恢复亮度"的逻辑（power_policy.cpp 只读亮度、不写），
 // 物理拔线瞬间链路已断无法写回，此限制已在界面如实说明。
 
+/**
+ * 仪表屏幕控制（中文定制固件 v0.23.23+）。
+ *
+ * 严格按照固件逻辑：App 只发送一条熄屏命令 `SYST:DISP:HOST ON`，仪表固件自己读取并保存当前
+ * 背光、熄灭屏幕；数据线断开后由固件自动恢复。App 不读取、不保存、也不负责恢复亮度——
+ * 因此物理拔线这种来不及发命令的情况也能可靠恢复。
+ *
+ * 旧版用 `SYST:SET "display.brightness"`（会改持久设置，拔线后永久黑屏）已废弃。
+ */
 class ScreenControl(private val session: ScpiSession, private val scope: CoroutineScope) {
     private val _autoBlank = MutableStateFlow(true)    // 连接后自动熄屏开关
     private val _blanked = MutableStateFlow(false)     // 当前屏幕是否已熄灭
-    private val _original = MutableStateFlow<Int?>(null) // 熄屏前的原亮度
-    private val _supported = MutableStateFlow(true)    // 仪表是否支持该设置项
+    private val _supported = MutableStateFlow(true)    // 仪表固件是否支持该命令
     private val _message = MutableStateFlow<String?>(null)
 
     val autoBlank: StateFlow<Boolean> = _autoBlank
     val blanked: StateFlow<Boolean> = _blanked
-    val original: StateFlow<Int?> = _original
+    // 保留字段以兼容界面：现在没有"App 记录的亮度"了，恒为 null。
+    val original: StateFlow<Int?> = MutableStateFlow(null)
     val supported: StateFlow<Boolean> = _supported
     val message: StateFlow<String?> = _message
 
-    private val path = "\"display.brightness\""
-
-    private suspend fun readBrightness(): Int? {
-        val line = session.query("SYST:SET? $path", 1500L) ?: return null
-        val v = line.trim().trim('"').toIntOrNull() ?: return null
-        return v.coerceIn(0, 100)
-    }
-
-    /** 固件原生命令：SYST:SET "display.brightness",<n>（0 熄灭）。 */
-    private suspend fun applyBlank(blank: Boolean): Boolean {
-        val target = if (blank) 0 else (_original.value ?: 65)
-        val errs = session.commandResult("SYST:SET $path,$target")
+    /** 固件命令：SYST:DISP:HOST <ON|OFF>，查询 SYST:DISP:HOST?。 */
+    private suspend fun command(blank: Boolean): Boolean {
+        val errs = session.commandResult("SYST:DISP:HOST ${if (blank) "ON" else "OFF"}")
         return errs.isEmpty()
     }
 
-    /** 连接成功后调用：记住原亮度并按设置熄屏。 */
+    /** 连接成功后调用：只发一条熄屏命令，保存与恢复全部由固件负责。 */
     suspend fun onConnected() {
         _message.value = null
-        val current = readBrightness()
-        if (current == null) {
-            _supported.value = false
-            _message.value = "仪表不支持背光亮度设置，已跳过熄屏功能"
-            return
-        }
-        _supported.value = true
-        _original.value = current
-        if (!_autoBlank.value) {
-            _blanked.value = current == 0
-            return
-        }
-        if (applyBlank(true)) {
+        if (!_autoBlank.value) return
+        if (command(true)) {
             _blanked.value = true
-            _message.value = "连接成功，仪表屏幕已自动熄灭（原亮度 $current%）"
+            _message.value = "已通知仪表熄屏（背光由仪表自行保存，断开后自动恢复）"
         } else {
-            _message.value = "自动熄屏失败，仪表拒绝了亮度设置"
+            _supported.value = false
+            _message.value = "仪表固件不支持自动熄屏，请确认已刷入中文定制固件"
         }
     }
 
-    /** 断开前调用：把原亮度写回仪表（仅 App 内主动断开有效）。 */
+    /** 断开前调用：物理拔线由固件自动恢复；这里仅在 App 内主动断开时补发 OFF（幂等、无副作用）。 */
     suspend fun onDisconnect() {
-        val originalValue = _original.value ?: return
         if (!_blanked.value) return
-        val errs = session.commandResult("SYST:SET $path,$originalValue")
-        if (errs.isEmpty()) {
-            _blanked.value = false
-            _message.value = "已恢复仪表屏幕亮度：$originalValue%"
-        } else {
-            _message.value = "恢复亮度失败：${errs.first()}"
-        }
+        if (command(false)) _blanked.value = false
     }
 
     /** 手动点亮 / 熄灭：异步执行，界面先响应。 */
@@ -637,10 +620,10 @@ class ScreenControl(private val session: ScpiSession, private val scope: Corouti
         _blanked.value = blank
         _message.value = null
         scope.launch {
-            val ok = applyBlank(blank)
+            val ok = command(blank)
             if (!ok) {
                 _blanked.value = !blank
-                _message.value = "屏幕控制失败，仪表拒绝了亮度设置"
+                _message.value = "屏幕控制失败，仪表固件不支持该命令"
             } else {
                 _message.value = if (blank) "仪表屏幕已熄灭" else "仪表屏幕已点亮"
             }
