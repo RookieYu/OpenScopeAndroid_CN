@@ -299,7 +299,11 @@ class ScopeEngine(private val session: ScpiSession, private val scope: Coroutine
             if (data == null) { delay(40); windowDirty = true; continue }
             val f = Parsers.parseFrameBlock(data)
             if (f == null) { windowDirty = true; continue }
-            if (f.seq != lastSeq) { lastSeq = f.seq; _frame.value = f; frames++ }
+            // zoyi_gui frameDone() 每帧都 emit，seq 只用于识别新帧，不能当刷新门控。
+            // 有些固件在连续采集时 seq 保持不变，旧逻辑会导致画面完全冻结、fps=0。
+            lastSeq = f.seq
+            _frame.value = f
+            frames++
 
             if (firmwareMeasurements && now() - lastMeasMs > 500) {
                 lastMeasMs = now(); fetchMeasurements()
@@ -476,32 +480,51 @@ class GeneratorControl(private val session: ScpiSession, private val scope: Coro
     val pinMode: StateFlow<Boolean> = _pinMode
     val message: StateFlow<String?> = _message
 
+    // 硬件能力不变，PIN 检测只需一次；每次 refresh/set 都问一遍 SYST:CAP?
+    // 会叠加串行查询耗时，是切换到信号源时明显卡顿的主因之一。
+    @Volatile private var pinChecked = false
+    @Volatile private var pinCache = false
+    @Volatile private var refreshing = false
+
     private suspend fun detectPin(): Boolean {
-        val cap = session.query("SYST:CAP?") ?: return false
-        val gen = Regex("(?:^|,)GEN=([A-Z]+)").find(cap.uppercase())?.groupValues?.get(1)
+        if (pinChecked) return pinCache
+        val cap = session.query("SYST:CAP?", 1500L)
+        val gen = cap?.let { Regex("(?:^|,)GEN=([A-Z]+)").find(it.uppercase())?.groupValues?.get(1) }
         val pin = gen == "PIN"
+        pinCache = pin
+        pinChecked = true
         _pinMode.value = pin
         return pin
     }
 
+    /** 单条查询的短超时：信号源状态字段多，默认 2 s 串行叠加会卡住界面。 */
+    private suspend fun q(cmd: String): String? = session.query(cmd, 900L)
+
     fun refresh() { scope.launch {
-        val pin = detectPin()
-        val shape = GenShape.parse(session.query("SOUR:FUNC?")) ?: _state.value.shape
-        val freq = Parsers.num(session.query("SOUR:FREQ?")) ?: _state.value.frequency
-        val duty = Parsers.num(session.query("SOUR:PULS:DCYC?")) ?: _state.value.duty
-        val out = Parsers.bool(session.query("OUTP?")) ?: false
-        val prof = session.query("SOUR:LEV:PROF?")?.trim()?.trim('"')?.uppercase()?.take(3) ?: "DED"
-        val low = Parsers.num(session.query("SOUR:LEV:LOW?"))?.toInt()
-        val high = Parsers.num(session.query("SOUR:LEV:HIGH?"))?.toInt()
-        val drive = session.query("SOUR:SQU:DRIV?")?.trim()?.uppercase().orEmpty()
-        val path = session.query("SOUR:LEV:PATH?")?.trim().orEmpty()
-        val startup = session.query("OUTP:STAR?")?.trim()?.uppercase().orEmpty()
-        _state.value = GenState(
-            shape = shape, frequency = freq, duty = duty, output = out,
-            level = if (prof in listOf("DED", "LOW", "HIGH", "CUST")) prof else "DED",
-            lowCode = low, highCode = high,
-            squareDrive = if (drive.startsWith("PWM")) "PWM" else "FACT",
-            path = path, startup = if (startup.startsWith("REST")) "REST" else "OFF")
+        if (refreshing) return@launch
+        refreshing = true
+        try {
+            val pin = detectPin()
+            val shape = GenShape.parse(q("SOUR:FUNC?")) ?: _state.value.shape
+            val freq = Parsers.num(q("SOUR:FREQ?")) ?: _state.value.frequency
+            val duty = Parsers.num(q("SOUR:PULS:DCYC?")) ?: _state.value.duty
+            val out = Parsers.bool(q("OUTP?")) ?: false
+            val prof = q("SOUR:LEV:PROF?")?.trim()?.trim('"')?.uppercase()?.take(3) ?: "DED"
+            // PIN 型号无 DAC 电平（查询返回 -241），与 zoyi_gui 一致跳过这些字段。
+            val low = if (pin) null else Parsers.num(q("SOUR:LEV:LOW?"))?.toInt()
+            val high = if (pin) null else Parsers.num(q("SOUR:LEV:HIGH?"))?.toInt()
+            val drive = if (pin) "FACT" else q("SOUR:SQU:DRIV?")?.trim()?.uppercase().orEmpty()
+            val path = if (pin) "" else q("SOUR:LEV:PATH?")?.trim().orEmpty()
+            val startup = q("OUTP:STAR?")?.trim()?.uppercase().orEmpty()
+            _state.value = GenState(
+                shape = shape, frequency = freq, duty = duty, output = out,
+                level = if (prof in listOf("DED", "LOW", "HIGH", "CUST")) prof else "DED",
+                lowCode = low, highCode = high,
+                squareDrive = if (drive.startsWith("PWM")) "PWM" else "FACT",
+                path = path, startup = if (startup.startsWith("REST")) "REST" else "OFF")
+        } finally {
+            refreshing = false
+        }
     } }
 
     fun setShape(shape: GenShape) = set("SOUR:FUNC ${shape.scpi}") { copy(shape = shape) }
@@ -519,11 +542,16 @@ class GeneratorControl(private val session: ScpiSession, private val scope: Coro
     }
 
     private fun set(cmd: String, change: GenState.() -> GenState) {
+        // 乐观更新：界面立即响应。旧实现每次 set 都全量 refresh 11 个字段，
+        // 每次调整频率/波形都要串行等一圈查询，操作明显发卡。
         _state.value = _state.value.change()
+        _message.value = null
         scope.launch {
             val errs = session.commandResult(cmd)
-            _message.value = errs.firstOrNull()?.let { "$cmd：$it（仪表保留了原设置）" }
-            refresh()
+            if (errs.isNotEmpty()) {
+                _message.value = "$cmd：${errs.first()}（仪表保留了原设置）"
+                refresh() // 被仪表拒绝时回读真实状态，纠正乐观值
+            }
         }
     }
 

@@ -236,17 +236,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 先等旧设备消失，再等新设备出现；重枚举时 VID/PID 不变。 */
     private suspend fun waitForReenumeration(manager: UsbManager, oldName: String?): UsbDevice? {
-        var gone = oldName == null
-        repeat(20) {
-            val now = UsbTransport.findDevice(manager)
-            if (now == null || now.deviceName != oldName) gone = true
-            if (gone) return@repeat
-            delay(250)
+        // 旧实现用 repeat { if (gone) return@repeat } —— return@repeat 只是 continue，
+        // 导致即使设备早已消失也要空跑满 20×250ms（5 秒），切模式因此明显卡顿。
+        if (oldName != null) {
+            var waited = 0
+            while (waited < 3000) {
+                val now = UsbTransport.findDevice(manager)
+                if (now == null || now.deviceName != oldName) break
+                delay(100); waited += 100
+            }
         }
-        if (!gone) return UsbTransport.findDevice(manager)
-        repeat(80) {
+        var waited = 0
+        while (waited < 8000) {
             UsbTransport.findDevice(manager)?.let { return it }
-            delay(250)
+            delay(100); waited += 100
         }
         return null
     }

@@ -42,7 +42,7 @@ jobs:
         run: |
           mkdir -p dist
           APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
-          cp "$APK" "dist/OpenScopeCN-1.1.0.apk"
+          cp "$APK" "dist/OpenScopeCN-1.1.1.apk"
           ls -lh dist
 
       - uses: actions/upload-artifact@v4
@@ -56,5 +56,5 @@ jobs:
         run: |
           gh release delete dev-build --yes --cleanup-tag || true
           gh release create dev-build dist/*.apk --prerelease \
-            --title "示波万用表 v1.1.0（zoyi_gui 协议对齐）" \
-            --notes "中文示波万用表上位机。v1.1.0 严格按 zoyi_gui 重写协议：SYST:MODE 模式切换、SYST:DMM:RES? 万用表读数、逐字段示波器轮询。侧载安装：允许浏览器/文件管理器安装未知来源应用。"
+            --title "示波万用表 v1.1.1（修复刷新与卡顿）" \
+            --notes "中文示波万用表上位机。v1.1.1 修复：示波器波形每帧刷新（不再依赖 seq 变化）；信号源切换/操作卡顿（去掉 USB 重枚举 5 秒空等、缓存 PIN 检测、缩短状态查询超时、设置后不全量回读）。侧载安装：允许浏览器/文件管理器安装未知来源应用。"
