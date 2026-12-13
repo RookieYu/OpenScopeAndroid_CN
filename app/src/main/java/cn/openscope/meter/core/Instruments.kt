@@ -557,3 +557,97 @@ class GeneratorControl(private val session: ScpiSession, private val scope: Coro
 
     fun clearMessage() { _message.value = null }
 }
+
+// ---------------------------------------------------------------------- 仪表屏幕控制
+//
+// 严格按 bve/OpenOSC 固件的 settings 路径实现（src/scpi/settings.cpp +
+// src/settings/setting_paths.cpp，docs/SCPI_DESKTOP.md「Settings paths」）：
+//   SYST:SET? "display.brightness"        读取当前背光亮度（JSON 数字 0..100）
+//   SYST:SET "display.brightness",<n>     设置背光亮度；0 即熄灭屏幕输出
+// 亮度是仪表持久设置。连接时先读取并记住原亮度，再置 0 熄屏；断开前写回原亮度。
+// 固件没有"USB 断开自动恢复亮度"的逻辑（power_policy.cpp 只读亮度、不写），
+// 物理拔线瞬间链路已断无法写回，此限制已在界面如实说明。
+
+class ScreenControl(private val session: ScpiSession, private val scope: CoroutineScope) {
+    private val _autoBlank = MutableStateFlow(true)    // 连接后自动熄屏开关
+    private val _blanked = MutableStateFlow(false)     // 当前屏幕是否已熄灭
+    private val _original = MutableStateFlow<Int?>(null) // 熄屏前的原亮度
+    private val _supported = MutableStateFlow(true)    // 仪表是否支持该设置项
+    private val _message = MutableStateFlow<String?>(null)
+
+    val autoBlank: StateFlow<Boolean> = _autoBlank
+    val blanked: StateFlow<Boolean> = _blanked
+    val original: StateFlow<Int?> = _original
+    val supported: StateFlow<Boolean> = _supported
+    val message: StateFlow<String?> = _message
+
+    private val path = "\"display.brightness\""
+
+    private suspend fun readBrightness(): Int? {
+        val line = session.query("SYST:SET? $path", 1500L) ?: return null
+        val v = line.trim().trim('"').toIntOrNull() ?: return null
+        return v.coerceIn(0, 100)
+    }
+
+    /** 固件原生命令：SYST:SET "display.brightness",<n>（0 熄灭）。 */
+    private suspend fun applyBlank(blank: Boolean): Boolean {
+        val target = if (blank) 0 else (_original.value ?: 65)
+        val errs = session.commandResult("SYST:SET $path,$target")
+        return errs.isEmpty()
+    }
+
+    /** 连接成功后调用：记住原亮度并按设置熄屏。 */
+    suspend fun onConnected() {
+        _message.value = null
+        val current = readBrightness()
+        if (current == null) {
+            _supported.value = false
+            _message.value = "仪表不支持背光亮度设置，已跳过熄屏功能"
+            return
+        }
+        _supported.value = true
+        _original.value = current
+        if (!_autoBlank.value) {
+            _blanked.value = current == 0
+            return
+        }
+        if (applyBlank(true)) {
+            _blanked.value = true
+            _message.value = "连接成功，仪表屏幕已自动熄灭（原亮度 $current%）"
+        } else {
+            _message.value = "自动熄屏失败，仪表拒绝了亮度设置"
+        }
+    }
+
+    /** 断开前调用：把原亮度写回仪表（仅 App 内主动断开有效）。 */
+    suspend fun onDisconnect() {
+        val originalValue = _original.value ?: return
+        if (!_blanked.value) return
+        val errs = session.commandResult("SYST:SET $path,$originalValue")
+        if (errs.isEmpty()) {
+            _blanked.value = false
+            _message.value = "已恢复仪表屏幕亮度：$originalValue%"
+        } else {
+            _message.value = "恢复亮度失败：${errs.first()}"
+        }
+    }
+
+    /** 手动点亮 / 熄灭：异步执行，界面先响应。 */
+    fun setBlank(blank: Boolean) {
+        _blanked.value = blank
+        _message.value = null
+        scope.launch {
+            val ok = applyBlank(blank)
+            if (!ok) {
+                _blanked.value = !blank
+                _message.value = "屏幕控制失败，仪表拒绝了亮度设置"
+            } else {
+                _message.value = if (blank) "仪表屏幕已熄灭" else "仪表屏幕已点亮"
+            }
+        }
+    }
+
+    fun setAutoBlank(on: Boolean) { _autoBlank.value = on }
+    fun clearMessage() { _message.value = null }
+}
+
