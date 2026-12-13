@@ -39,6 +39,12 @@ fun ToolsScreen(vm: AppViewModel) {
     val info by eng.info.collectAsState()
     val parallel by vm.parallel.collectAsState()
     val mode by vm.mode.collectAsState()
+    val screen = vm.screen
+    val blanked by (screen?.blanked ?: kotlinx.coroutines.flow.flowOf(false)).collectAsState(false)
+    val autoBlank by (screen?.autoBlank ?: kotlinx.coroutines.flow.flowOf(true)).collectAsState(true)
+    val originalBrightness by (screen?.original ?: kotlinx.coroutines.flow.flowOf<Int?>(null)).collectAsState(null)
+    val screenSupported by (screen?.supported ?: kotlinx.coroutines.flow.flowOf(true)).collectAsState(true)
+    val screenMsg by (screen?.message ?: kotlinx.coroutines.flow.flowOf<String?>(null)).collectAsState(null)
     var command by remember { mutableStateOf("") }
 
     Column(Modifier.fillMaxSize().background(Palette.background).verticalScroll(rememberScrollState())
@@ -55,6 +61,39 @@ fun ToolsScreen(vm: AppViewModel) {
                 DataRow("通道数", info?.channels?.toString() ?: "--")
                 DataRow("最大存储深度", info?.maxRecord?.let { "$it 点" } ?: "--")
                 DataRow("标识", info?.idn?.ifEmpty { "--" } ?: "--")
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        SectionTitle("仪表屏幕（连接后自动熄灭）")
+        Box(Modifier.fillMaxWidth().background(Palette.surface, RoundedCornerShape(10.dp))
+            .border(1.dp, Palette.border, RoundedCornerShape(10.dp)).padding(12.dp)) {
+            Column {
+                Text("当前状态：${if (blanked) "已熄灭" else "点亮"}　原始亮度：${originalBrightness?.let { "$it%" } ?: "--"}",
+                    fontSize = 12.sp, color = if (blanked) Palette.warn else Palette.text)
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth()) {
+                    ActionButton(if (blanked) "点亮屏幕" else "熄灭屏幕",
+                        { vm.setScreenBlank(!blanked) }, Modifier.weight(1f), active = blanked)
+                    Spacer(Modifier.width(8.dp))
+                    ActionButton("自动熄屏 ${if (autoBlank) "开" else "关"}",
+                        { vm.setAutoBlank(!autoBlank) }, Modifier.weight(1f), active = autoBlank)
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth()) {
+                    ActionButton("断开连接并恢复亮度", { vm.disconnectWithRestore() }, Modifier.weight(1f))
+                }
+                if (!screenSupported) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("仪表不支持背光设置，此功能不可用。", fontSize = 10.sp, color = Palette.error)
+                }
+                screenMsg?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, fontSize = 10.sp, color = Palette.textDim)
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("说明：连接后通过固件原生命令熄灭仪表屏幕；点“点亮屏幕”可手动恢复。物理拔线时链路已断，固件不会自动恢复亮度，请重新连接后再点“点亮屏幕”。",
+                    fontSize = 10.sp, color = Palette.textDim)
             }
         }
 
