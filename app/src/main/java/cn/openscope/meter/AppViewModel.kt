@@ -10,6 +10,7 @@ import cn.openscope.meter.core.DemoTransport
 import cn.openscope.meter.core.GeneratorControl
 import cn.openscope.meter.core.LinkClosedException
 import cn.openscope.meter.core.MeterControl
+import cn.openscope.meter.core.ScreenControl
 import cn.openscope.meter.core.ScpiSession
 import cn.openscope.meter.core.ScopeEngine
 import cn.openscope.meter.core.TcpTransport
@@ -74,6 +75,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     @Volatile var generator: GeneratorControl? = null
         private set
+    @Volatile var screen: ScreenControl? = null
+        private set
 
     private var demo = false
 
@@ -125,9 +128,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val eng = ScopeEngine(s, viewModelScope)
                 val meterCtl = MeterControl(s, viewModelScope)
                 val genCtl = GeneratorControl(s, viewModelScope)
+                val screenCtl = ScreenControl(s, viewModelScope)
                 scopeEngine = eng
                 meter = meterCtl
                 generator = genCtl
+                screen = screenCtl
 
                 val mode = if (demo) (expectedMode ?: InstrumentMode.SCOP) else detectMode(s, expectedMode)
                 val parallel = if (demo) false else
@@ -137,6 +142,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 activate(mode)
                 _connection.value = ConnectionState.Connected(what, demo)
                 appendLog(". 连接成功：$what · ${mode.label}${if (parallel) " · 并行会话" else ""}")
+                // 真机连接后自动熄灭仪表屏幕（固件原生 SYST:SET "display.brightness",0）
+                if (!demo) screenCtl.onConnected()
             } catch (e: LinkClosedException) {
                 _connection.value = ConnectionState.Failed("连接中断：${e.message}")
                 appendLog("! 连接中断：${e.message}")
@@ -277,6 +284,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try { session?.note(". 断开连接") } catch (_: Exception) {}
         }
         session?.close()
+        screen = null
         session = null
         currentTransport = null
         scopeEngine = null
@@ -288,6 +296,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _switching.value = null
         _connection.value = ConnectionState.Disconnected
     }
+
+    /**
+     * 用户主动断开：先把仪表屏幕亮度写回原值，再断开链路。
+     * 必须在链路仍在时执行；物理拔线无此机会（固件无断开自动恢复逻辑）。
+     */
+    fun disconnectWithRestore() {
+        val s = screen
+        val current = session
+        if (s == null || current == null || demo) { disconnect(); return }
+        viewModelScope.launch {
+            try { s.onDisconnect() } catch (_: Exception) {}
+            disconnect()
+        }
+    }
+
+    // 屏幕控制转发
+    fun setScreenBlank(blank: Boolean) { screen?.setBlank(blank) }
+    fun setAutoBlank(on: Boolean) { screen?.setAutoBlank(on) }
 
     // 兼容旧调用
     fun startMeter() = setInstrument(Instrument.METER)
